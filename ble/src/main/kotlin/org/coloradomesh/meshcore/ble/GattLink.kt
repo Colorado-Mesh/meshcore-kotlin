@@ -135,7 +135,8 @@ class GattLink(
         pump()
     }
 
-    fun close() = handler.post { shutdown("Disconnected") }
+    /** Ends the link, from any state, and reports it closed once, with [reason]. */
+    fun close(reason: String = "Disconnected") = handler.post { shutdown(reason) }
 
     private fun limit(ms: Long, onTimeout: () -> Unit) {
         clearLimit()

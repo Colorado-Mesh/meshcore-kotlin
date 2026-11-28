@@ -52,8 +52,10 @@ class RadioSession(
     fun open() {
         val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
         if (adapter == null || !adapter.isEnabled) {
-            ticker.shutdownNow()
-            closedTo("Bluetooth is off")
+            // Close the link, not just report it closed: it has a thread of its own, started
+            // when the session was made, which only closing ends. The close comes through
+            // onClosed below, once, on the link's thread, as for any other failure.
+            link.close("Bluetooth is off")
             return
         }
         link.connect(adapter.getRemoteDevice(address))

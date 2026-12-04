@@ -456,4 +456,40 @@ class MeshPictureTest {
         // And it still holds back beacons sent before it.
         assertTrue(picture.isLateBeacon(ridge, beacon, sentAt = now + 90))
     }
+
+    @Test
+    fun aChannelBeaconGivenToTheOnlyRidgeIsTakenBackWhenASecondArrives() {
+        val picture = picture()
+        picture.putContact(contact('a', name = "Ridge"))
+        // Heard on a channel while Ridge was the only one: it's taken as theirs...
+        val posted = picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", beacon, now, now)!!
+        assertEquals("K:" + "a".repeat(64), posted.senderId)
+        // ...until a second Ridge arrives; then neither can cancel it.
+        picture.putContact(contact('b', name = "Ridge"))
+        assertNull(picture.endBeacon(MeshPicture.MecpSender("Ridge", "a".repeat(64)), "in a direct message", iAmOk, now + 60, now + 60))
+        assertNull(picture.forgetLatestMecp(MeshPicture.MecpSender("Ridge", "a".repeat(64))))
+    }
+
+    @Test
+    fun aClockFarAheadCannotSilenceLaterBeacons() {
+        val picture = picture()
+        val ridge = MeshPicture.MecpSender("Ridge", "a".repeat(64))
+        picture.putContact(contact('a', name = "Ridge"))
+        val yearAhead = now + 365L * 24 * 3600
+        // One cancel from a clock a year ahead...
+        picture.endBeacon(ridge, "in a direct message", iAmOk, now, sentAt = yearAhead)
+        // ...doesn't hold back a beacon sent with the right time once the allowed skew has passed.
+        assertFalse(picture.isLateBeacon(ridge, beacon, sentAt = now + 700))
+        assertNotNull(picture.putMecp(ridge, "in a direct message", beacon, now + 700, sentAt = now + 700))
+    }
+
+    @Test
+    fun aBeaconFromAClockFarAheadCanStillBeCancelled() {
+        val picture = picture()
+        val ridge = MeshPicture.MecpSender("Ridge", "a".repeat(64))
+        picture.putContact(contact('a', name = "Ridge"))
+        val posted = picture.putMecp(ridge, "in a direct message", beacon, now, sentAt = now + 365L * 24 * 3600)!!
+        // A cancel sent later with the right time still ends it.
+        assertEquals(posted.uid, picture.endBeacon(ridge, "in a direct message", iAmOk, now + 900, sentAt = now + 900)!!.uid)
+    }
 }

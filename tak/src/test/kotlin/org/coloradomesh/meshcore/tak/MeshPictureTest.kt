@@ -521,4 +521,28 @@ class MeshPictureTest {
         picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 10, sentAt = now + 620)
         assertTrue(picture.isLateBeacon(ridgeA, beacon, sentAt = now + 619, nowSeconds = now + 20))
     }
+
+    @Test
+    fun aForgedChannelBeaconCannotHoldBackTheRealOne() {
+        val picture = picture()
+        // Someone posts as "Ridge" on a channel, timed five minutes ahead.
+        picture.putMecp(ridgeOnChannel, "on #emergency", beacon, now, sentAt = now + 300)
+        // The real Ridge's beacon, with the right time, still shows.
+        val real = Mecp.parse("MECP/0/B01 48.7000,20.2000")!!
+        assertFalse(picture.isLateBeacon(ridgeOnChannel, real, sentAt = now + 5, nowSeconds = now + 5))
+        val shown = picture.putMecp(ridgeOnChannel, "on #emergency", real, now + 5, sentAt = now + 5)!!
+        assertEquals(48.7, shown.latitude, 0.0001)
+    }
+
+    @Test
+    fun aCancelReachesOnlyMessagesSentBeforeIt() {
+        val picture = picture()
+        val mayday = picture.putMecp(ridgeA, "in a direct message", beacon, now, sentAt = now + 20)!!
+        assertEquals(now + 20, mayday.sentAt)
+        // An "I am OK" sent at +10, heard after the MAYDAY sent at +20, doesn't reach it.
+        assertFalse(picture.mecpCancelReaches(mayday, sentAt = now + 10, nowSeconds = now + 30))
+        assertTrue(picture.mecpCancelReaches(mayday, sentAt = now + 25, nowSeconds = now + 30))
+        // A place an app built without times is always reached.
+        assertTrue(picture.mecpCancelReaches(MeshPicture.MecpPlace("x", "Ridge", 0.0, 0.0), sentAt = 0, nowSeconds = now))
+    }
 }

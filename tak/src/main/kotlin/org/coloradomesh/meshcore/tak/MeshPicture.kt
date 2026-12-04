@@ -250,12 +250,23 @@ class MeshPicture(private val appName: String) {
     /**
      * Whether a cancel (B03 or D04) sent at [sentAt], heard at [nowSeconds], reaches the message
      * [place] shows: false when that message was sent after the cancel, as far as the times can be
-     * compared ([sentBefore]), so an older cancel heard late doesn't clear a newer MAYDAY's alert.
-     * Apps check it before cancelling an alert; which senders a cancel reaches is
-     * [mecpSenderIds].
+     * compared ([cancelReaches]), so an older cancel heard late doesn't clear a newer MAYDAY's
+     * alert, and when the times can't be compared the alert stays. Apps check it before
+     * cancelling an alert; which senders a cancel reaches is [mecpSenderIds].
      */
     fun mecpCancelReaches(place: MecpPlace, sentAt: Long, nowSeconds: Long): Boolean =
-        !sentBefore(sentAt, isAhead(sentAt, nowSeconds), place.sentAt, place.ahead, orSame = false)
+        place.sentAt == Long.MIN_VALUE || cancelReaches(sentAt, isAhead(sentAt, nowSeconds), place.sentAt, place.ahead)
+
+    /**
+     * Whether a cancel sent at [cancelAt] ([cancelAhead]) reaches a message sent at [messageAt]
+     * ([messageAhead]): only when it was sent at or after it and the two can be compared
+     * ([sentBefore]). Times on different footings far apart can't be ordered: a clock put right
+     * between them, or a clock that's always ahead and a long delay, look the same. Then the
+     * emergency stays up rather than be cleared by what may be an older cancel; it lasts until
+     * it expires, or a cancel that can be compared ends it.
+     */
+    private fun cancelReaches(cancelAt: Long, cancelAhead: Boolean, messageAt: Long, messageAhead: Boolean): Boolean =
+        cancelAt >= messageAt && (cancelAhead == messageAhead || cancelAt - messageAt <= MAX_CLOCK_SKEW_SECONDS)
 
     /**
      * Whether a message sent at [earlier] (far ahead when heard: [earlierAhead]) was sent before
@@ -350,8 +361,9 @@ class MeshPicture(private val appName: String) {
             markSeen(seen)
             recordCancel(id, sentAt, ahead)
             val beacon = mecpMarks[beaconUid(id)] ?: continue
-            // An old cancel heard again mustn't end a beacon sent after it.
-            if (sentBefore(sentAt, ahead, beacon.sentAt, beacon.ahead, orSame = false)) continue
+            // An old cancel heard again mustn't end a beacon sent after it, nor one it can't be
+            // ordered against.
+            if (!cancelReaches(sentAt, ahead, beacon.sentAt, beacon.ahead)) continue
             val changed = beacon.copy(where = where, message = message, heardAt = nowSeconds, sentAt = sentAt, ahead = ahead)
             mecpMarks.remove(beacon.uid)
             mecpMarks[beacon.uid] = changed

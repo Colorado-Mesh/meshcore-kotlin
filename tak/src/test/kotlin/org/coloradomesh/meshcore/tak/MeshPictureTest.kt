@@ -455,10 +455,23 @@ class MeshPictureTest {
     }
 
     @Test
-    fun aRightTimeCancelEndsABeaconFromAClockFarAhead() {
+    fun aCancelThatCannotBeOrderedLeavesAFarAheadBeaconUp() {
         val picture = picture()
+        // A beacon from a clock a year ahead, then a right-time "I am OK": they can't be ordered
+        // (a clock put right, or an always-fast clock and a long delay), so the emergency stays.
         val posted = picture.putMecp(ridgeA, "in a direct message", beacon, now, sentAt = now + 365L * 24 * 3600)!!
-        assertEquals(listOf(posted.uid), picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 900, sentAt = now + 900).map { it.uid })
+        assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 900, sentAt = now + 900).isEmpty())
+        assertFalse(picture.mecpCancelReaches(posted, sentAt = now + 900, nowSeconds = now + 900))
+        assertTrue(picture.markers(now + 900).single { it.uid == posted.uid }.remarks!!.contains(Mecp.describe(beacon)))
+    }
+
+    @Test
+    fun aDelayedOlderCancelFromAFastClockLeavesTheNewerBeacon() {
+        val picture = picture()
+        // A clock always 1000 s ahead: the beacon is heard at once, an older cancel 500 s late.
+        val posted = picture.putMecp(ridgeA, "in a direct message", beacon, now, sentAt = now + 1000)!!
+        assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 500, sentAt = now).isEmpty())
+        assertFalse(picture.mecpCancelReaches(posted, sentAt = now, nowSeconds = now + 500))
     }
 
     @Test

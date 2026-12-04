@@ -490,4 +490,35 @@ class MeshPictureTest {
         assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 10, sentAt = now + 605).isEmpty())
         assertTrue(picture.markers(now + 10).single { it.uid == shown.uid }.remarks!!.contains(Mecp.describe(beacon)))
     }
+
+    @Test
+    fun aReplayedCancelDoesNotEndABeaconSentAfterAClockFix() {
+        val picture = picture()
+        val yearAhead = now + 365L * 24 * 3600
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now, sentAt = yearAhead)
+        val shown = picture.putMecp(ridgeA, "in a direct message", beacon, now + 10, sentAt = now + 5)!!
+        // The year-ahead cancel is heard again.
+        assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 20, sentAt = yearAhead).isEmpty())
+        assertTrue(picture.markers(now + 20).single { it.uid == shown.uid }.remarks!!.contains(Mecp.describe(beacon)))
+    }
+
+    @Test
+    fun aReplayedFarAheadBeaconStaysCancelled() {
+        val picture = picture()
+        val yearAhead = now + 365L * 24 * 3600
+        picture.putMecp(ridgeA, "in a direct message", beacon, now, sentAt = yearAhead)
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 900, sentAt = now + 900)
+        assertTrue(picture.isLateBeacon(ridgeA, beacon, sentAt = yearAhead, nowSeconds = now + 950))
+        assertNull(picture.putMecp(ridgeA, "in a direct message", beacon, now + 950, sentAt = yearAhead))
+        // A genuinely newer beacon still shows.
+        assertNotNull(picture.putMecp(ridgeA, "in a direct message", beacon, now + 1000, sentAt = now + 1000))
+    }
+
+    @Test
+    fun aFarAheadCancelDoesNotHideANearerOne() {
+        val picture = picture()
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now, sentAt = now + 10_000)
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 10, sentAt = now + 620)
+        assertTrue(picture.isLateBeacon(ridgeA, beacon, sentAt = now + 619, nowSeconds = now + 20))
+    }
 }

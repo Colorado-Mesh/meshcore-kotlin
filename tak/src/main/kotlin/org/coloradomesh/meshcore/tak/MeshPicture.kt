@@ -83,19 +83,36 @@ class MeshPicture(private val appName: String) {
     )
 
     /**
-     * The latest B03 ("cancel beacon, I am OK") times for one sender identity, by the sender's
-     * clock: a B01 sent no later than one is a late copy and must not bring the beacon back.
-     * Times that were believable when heard and times from a clock far ahead are kept apart
-     * ([sentBefore] decides when two times can be compared), so a clock set wrong once can't
-     * silence the sender's later, right-time beacons.
+     * A B03 ("cancel beacon, I am OK") as the sender timed it, and whether that time was more
+     * than [MAX_CLOCK_SKEW_SECONDS] ahead of this clock when heard. A B01 sent no later than one
+     * ([sentBefore]) is a late copy and must not bring the beacon back.
      */
-    private data class Cutoff(val believable: Long? = null, val ahead: Long? = null)
+    private data class Cancel(val sentAt: Long, val ahead: Boolean)
 
     /**
-     * [Cutoff]s by sender identity ([mecpSenderIds]). Kept through [clear], oldest first, up to
-     * [MAX_CANCELS]. Locked on [mecpMarks].
+     * Each sender identity's latest cancels ([mecpSenderIds]), up to [MAX_CANCELS_EACH], every
+     * one checked: keeping only the greatest time would let a cancel from a clock set far ahead
+     * hide a nearer one that holds back a late beacon. Kept through [clear], senders oldest first,
+     * up to [MAX_CANCELS]. Locked on [mecpMarks].
      */
-    private val beaconCancels = LinkedHashMap<String, Cutoff>()
+    private val beaconCancels = LinkedHashMap<String, List<Cancel>>()
+
+    /**
+     * B01 and B03 messages already acted on, by sender identity, sender's time and text: a copy
+     * heard again is the same message, whatever the clocks, and is not acted on twice. Without
+     * this, a replayed cancel could end a beacon sent after it, or a replayed beacon come back
+     * after its cancel, once a clock set wrong had been put right. Oldest first, up to
+     * [MAX_SEEN]. Locked on [mecpMarks].
+     */
+    private val seenBeaconMessages = LinkedHashSet<String>()
+
+    private fun seenKey(id: String, sentAt: Long, message: Mecp.Message) = "$id|$sentAt|${message.raw}"
+
+    private fun markSeen(key: String) {
+        seenBeaconMessages.remove(key)
+        seenBeaconMessages.add(key)
+        while (seenBeaconMessages.size > MAX_SEEN) seenBeaconMessages.remove(seenBeaconMessages.first())
+    }
 
     /**
      * Who sent an MECP message: the [name] written with it, and the sender's public key when the
@@ -238,15 +255,16 @@ class MeshPicture(private val appName: String) {
     /**
      * Whether [message] is a B01 ("distress beacon active") that must not be shown: [sender] sent
      * it, by their clock ([sentAt], seconds), no later than their latest B03, or before the beacon
-     * already shown for them (issue #14), as far as the times can be compared ([sentBefore]).
+     * already shown for them (issue #14), as far as the times can be compared ([sentBefore]); or
+     * it is a copy of a B01 already shown.
      */
     fun isLateBeacon(sender: MecpSender, message: Mecp.Message, sentAt: Long, nowSeconds: Long): Boolean = synchronized(mecpMarks) {
         if (BEACON_ON !in message.codes) return false
         val id = mecpSenderId(sender)
+        if (seenKey(id, sentAt, message) in seenBeaconMessages) return true
         val ahead = isAhead(sentAt, nowSeconds)
-        val cutoff = beaconCancels[id]
-        cutoff?.believable?.let { if (sentBefore(sentAt, ahead, it, false, orSame = true)) return true }
-        cutoff?.ahead?.let { if (sentBefore(sentAt, ahead, it, true, orSame = true)) return true }
+        val cancels = beaconCancels[id].orEmpty()
+        if (cancels.any { sentBefore(sentAt, ahead, it.sentAt, it.ahead, orSame = true) }) return true
         val shown = mecpMarks[beaconUid(id)]
         shown != null && BEACON_ON in shown.message.codes && sentBefore(sentAt, ahead, shown.sentAt, shown.ahead, orSame = false)
     }
@@ -275,6 +293,7 @@ class MeshPicture(private val appName: String) {
             where = where, message = message, latitude = lat, longitude = lon, heardAt = nowSeconds,
         )
         mecpMarks[uid] = mark
+        if (BEACON_ON in message.codes) markSeen(seenKey(id, sentAt, message))
         while (mecpMarks.size > MAX_MECP_MARKS) evictOne()
         // The limit can drop the new marker itself, when every other one is more serious.
         if (uid in mecpMarks) place(mark) else null
@@ -299,6 +318,10 @@ class MeshPicture(private val appName: String) {
         val ahead = isAhead(sentAt, nowSeconds)
         val ended = ArrayList<MecpPlace>()
         for (id in mecpSenderIds(sender)) {
+            // A copy of a cancel already acted on changes nothing.
+            val seen = seenKey(id, sentAt, message)
+            if (seen in seenBeaconMessages) continue
+            markSeen(seen)
             recordCancel(id, sentAt, ahead)
             val beacon = mecpMarks[beaconUid(id)] ?: continue
             // An old cancel heard again mustn't end a beacon sent after it.
@@ -312,12 +335,8 @@ class MeshPicture(private val appName: String) {
     }
 
     private fun recordCancel(id: String, sentAt: Long, ahead: Boolean) {
-        val was = beaconCancels.remove(id) ?: Cutoff()
-        beaconCancels[id] = if (ahead) {
-            was.copy(ahead = maxOf(sentAt, was.ahead ?: Long.MIN_VALUE))
-        } else {
-            was.copy(believable = maxOf(sentAt, was.believable ?: Long.MIN_VALUE))
-        }
+        val was = beaconCancels.remove(id).orEmpty()
+        beaconCancels[id] = (was + Cancel(sentAt, ahead)).takeLast(MAX_CANCELS_EACH)
         while (beaconCancels.size > MAX_CANCELS) beaconCancels.remove(beaconCancels.keys.first())
     }
 
@@ -661,7 +680,13 @@ class MeshPicture(private val appName: String) {
         /** How far ahead of this clock a sender's timestamp is believable. */
         private const val MAX_CLOCK_SKEW_SECONDS = 600L
 
-        /** Senders whose latest beacon cancel is remembered. */
+        /** Cancels remembered for each sender. */
+        private const val MAX_CANCELS_EACH = 8
+
+        /** Beacons and cancels remembered as already acted on. */
+        private const val MAX_SEEN = 500
+
+        /** Senders whose beacon cancels are remembered. */
         private const val MAX_CANCELS = 200
 
         /** Drills rank below ROUTINE (3) when markers must be dropped. */

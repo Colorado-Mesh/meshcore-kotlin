@@ -9,6 +9,7 @@ import org.coloradomesh.meshcore.protocol.Position
 import org.coloradomesh.meshcore.protocol.SelfInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -237,7 +238,7 @@ class MeshPictureTest {
         val picture = picture()
         val message = Mecp.parse("MECP/0/M01 M07 2pax P05 48.6520,20.1305")
         assertNotNull(message)
-        val place = picture.putMecp("Ridge", "on #emergency", message!!, now)
+        val place = picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", message!!, now, now)
         assertNotNull(place)
         val marker = picture.markers(now).single { it.uid == place!!.uid }
         assertEquals(CotEvents.SPOT_TYPE, marker.cotType)
@@ -254,7 +255,7 @@ class MeshPictureTest {
         val picture = picture()
         val message = Mecp.parse("MECP/3/D03")
         assertNotNull(message)
-        assertNull(picture.putMecp("Ridge", "on #emergency", message!!, now))
+        assertNull(picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", message!!, now, now))
     }
 
     @Test
@@ -264,13 +265,13 @@ class MeshPictureTest {
         for (i in 1..50) {
             val mayday = Mecp.parse("MECP/0/M01 48.6520,20.1305")
             assertNotNull(mayday)
-            assertNotNull(picture.putMecp("Sender $i", "on #emergency", mayday!!, now))
+            assertNotNull(picture.putMecp(MeshPicture.MecpSender("Sender $i"), "on #emergency", mayday!!, now, now))
         }
         // A day and an hour later, without the map being refreshed in between, a ROUTINE message arrives.
         val later = now + 25 * 3_600
         val routine = Mecp.parse("MECP/3/M01 48.6520,20.1305")
         assertNotNull(routine)
-        val place = picture.putMecp("Ridge", "on #emergency", routine!!, later)
+        val place = picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", routine!!, later, later)
         assertNotNull(place)
         assertEquals(listOf(place!!.uid), picture.markers(later).map { it.uid })
     }
@@ -303,9 +304,97 @@ class MeshPictureTest {
     fun aMarkerTheLimitDropsAtOnceIsNotReported() {
         val picture = picture()
         val mayday = Mecp.parse("MECP/0/M01 48.6520,20.1305")!!
-        for (i in 1..50) assertNotNull(picture.putMecp("Sender $i", "on #emergency", mayday, now))
+        for (i in 1..50) assertNotNull(picture.putMecp(MeshPicture.MecpSender("Sender $i"), "on #emergency", mayday, now, now))
         val routine = Mecp.parse("MECP/3/M01 48.6520,20.1305")!!
-        assertNull(picture.putMecp("Ridge", "on #emergency", routine, now))
+        assertNull(picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", routine, now, now))
         assertEquals(50, picture.markers(now).size)
+    }
+
+    // --- MECP senders (issue #13) and late beacons (issue #14) ---------------------------------
+
+    private val beacon = Mecp.parse("MECP/0/B01 48.6520,20.1305")!!
+    private val iAmOk = Mecp.parse("MECP/0/B03")!!
+    private val oops = Mecp.parse("MECP/0/D04")!!
+
+    private fun twoRidges(picture: MeshPicture): Pair<MeshPicture.MecpSender, MeshPicture.MecpSender> {
+        picture.putContact(contact('a', name = "Ridge"))
+        picture.putContact(contact('b', name = "Ridge"))
+        return MeshPicture.MecpSender("Ridge", "a".repeat(64)) to MeshPicture.MecpSender("Ridge", "b".repeat(64))
+    }
+
+    @Test
+    fun twoContactsWithOneNameKeepTheirOwnBeacons() {
+        val picture = picture()
+        val (first, second) = twoRidges(picture)
+        val one = picture.putMecp(first, "in a direct message", beacon, now, now)!!
+        val two = picture.putMecp(second, "in a direct message", beacon, now, now)!!
+        assertNotEquals(one.uid, two.uid)
+        assertEquals("a".repeat(64), one.senderKey)
+        // The second's "I am OK" ends only the second's beacon.
+        assertEquals(two.uid, picture.endBeacon(second, "in a direct message", iAmOk, now + 60, now + 60)!!.uid)
+        val markers = picture.markers(now + 60).associateBy { it.uid }
+        assertTrue(markers.getValue(one.uid).remarks!!.contains(Mecp.describe(beacon)))
+        assertTrue(markers.getValue(two.uid).remarks!!.contains(Mecp.describe(iAmOk)))
+    }
+
+    @Test
+    fun aD04TakesOnlyItsOwnSendersMarker() {
+        val picture = picture()
+        val (first, second) = twoRidges(picture)
+        val mayday = Mecp.parse("MECP/0/M01 48.6520,20.1305")!!
+        val one = picture.putMecp(first, "in a direct message", mayday, now, now)!!
+        picture.putMecp(second, "in a direct message", Mecp.parse("MECP/1/M01 48.6520,20.1305")!!, now, now)
+        assertEquals(one.uid, picture.forgetLatestMecp(first)!!.uid)
+        assertNull(picture.forgetLatestMecp(first))
+    }
+
+    @Test
+    fun aChannelBeaconAndADirectCancelMatchWhenTheNameIsOneContacts() {
+        val picture = picture()
+        picture.putContact(contact('a', name = "Ridge"))
+        val posted = picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", beacon, now, now)!!
+        val ended = picture.endBeacon(MeshPicture.MecpSender("Ridge", "a".repeat(64)), "in a direct message", iAmOk, now + 60, now + 60)
+        assertEquals(posted.uid, ended!!.uid)
+    }
+
+    @Test
+    fun aChannelBeaconUnderASharedNameIsNotCancelledByEitherContact() {
+        val picture = picture()
+        val (first, _) = twoRidges(picture)
+        val posted = picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", beacon, now, now)!!
+        assertEquals("N:Ridge", posted.senderId)
+        assertNull(picture.endBeacon(first, "in a direct message", iAmOk, now + 60, now + 60))
+        assertNull(picture.forgetLatestMecp(first))
+        // An unverified note still finds it by name.
+        assertEquals(posted.uid, picture.noteOnMecp(MeshPicture.MecpSender("Ridge"), "not acted on", beaconFirst = true)!!.uid)
+    }
+
+    @Test
+    fun aLateBeaconDoesNotBringBackACancelledOne() {
+        val picture = picture()
+        val ridge = MeshPicture.MecpSender("Ridge", "a".repeat(64))
+        picture.putContact(contact('a', name = "Ridge"))
+        picture.putMecp(ridge, "in a direct message", beacon, now, sentAt = now)
+        picture.endBeacon(ridge, "in a direct message", iAmOk, now + 120, sentAt = now + 100)
+        // A copy of a beacon sent before the cancel, heard after it.
+        assertTrue(picture.isLateBeacon(ridge, beacon, sentAt = now + 50))
+        assertNull(picture.putMecp(ridge, "in a direct message", beacon, now + 180, sentAt = now + 50))
+        val shown = picture.markers(now + 180).single { it.uid.startsWith("MECP-B-") }
+        assertTrue(shown.remarks!!.contains(Mecp.describe(iAmOk)))
+        // A beacon sent after the cancel is a new one.
+        assertFalse(picture.isLateBeacon(ridge, beacon, sentAt = now + 200))
+        assertNotNull(picture.putMecp(ridge, "in a direct message", beacon, now + 240, sentAt = now + 200))
+        assertTrue(picture.markers(now + 240).single { it.uid.startsWith("MECP-B-") }.remarks!!.contains(Mecp.describe(beacon)))
+    }
+
+    @Test
+    fun aCancelIsRememberedThroughClearAndEvenWithNoBeaconShown() {
+        val picture = picture()
+        val ridge = MeshPicture.MecpSender("Ridge", "a".repeat(64))
+        assertNull(picture.endBeacon(ridge, "in a direct message", iAmOk, now, sentAt = now))
+        picture.clear()
+        assertTrue(picture.isLateBeacon(ridge, beacon, sentAt = now - 10))
+        // Only beacons are held back: other messages aren't.
+        assertFalse(picture.isLateBeacon(ridge, Mecp.parse("MECP/0/M01 48.6520,20.1305")!!, sentAt = now - 10))
     }
 }

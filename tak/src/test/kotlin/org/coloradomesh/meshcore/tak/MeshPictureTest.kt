@@ -469,4 +469,25 @@ class MeshPictureTest {
         assertFalse(picture.isLateBeacon(MeshPicture.MecpSender("S0", "%064x".format(0)), beacon, now - 10, now))
         assertTrue(picture.isLateBeacon(MeshPicture.MecpSender("S249", "%064x".format(249)), beacon, now - 10, now))
     }
+
+    @Test
+    fun aDelayedBeaconCannotSlipUnderACancelAtTheTenMinuteEdge() {
+        val picture = picture()
+        // A clock 610 s ahead: the cancel is far ahead when heard, the older beacon just isn't.
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now, sentAt = now + 610)
+        assertTrue(picture.isLateBeacon(ridgeA, beacon, sentAt = now + 609, nowSeconds = now + 10))
+        // Heard together, either side of the edge.
+        val other = MeshPicture.MecpSender("Peak", "c".repeat(64))
+        picture.endBeacon(other, "in a direct message", iAmOk, now, sentAt = now + 601)
+        assertTrue(picture.isLateBeacon(other, beacon, sentAt = now + 600, nowSeconds = now))
+    }
+
+    @Test
+    fun anOldCancelAtTheEdgeDoesNotEndANewerBeacon() {
+        val picture = picture()
+        // The beacon is far ahead when heard; an older cancel, heard later, is just believable.
+        val shown = picture.putMecp(ridgeA, "in a direct message", beacon, now, sentAt = now + 610)!!
+        assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 10, sentAt = now + 605).isEmpty())
+        assertTrue(picture.markers(now + 10).single { it.uid == shown.uid }.remarks!!.contains(Mecp.describe(beacon)))
+    }
 }

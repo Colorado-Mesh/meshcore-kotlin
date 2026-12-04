@@ -85,9 +85,9 @@ class MeshPicture(private val appName: String) {
     /**
      * The latest B03 ("cancel beacon, I am OK") times for one sender identity, by the sender's
      * clock: a B01 sent no later than one is a late copy and must not bring the beacon back.
-     * Times that were believable when heard and times from a clock far ahead are kept apart, and
-     * each only holds back beacons on the same footing, so a clock set wrong once can't silence
-     * the sender's later, right-time beacons, and sender order is compared on their own clock.
+     * Times that were believable when heard and times from a clock far ahead are kept apart
+     * ([sentBefore] decides when two times can be compared), so a clock set wrong once can't
+     * silence the sender's later, right-time beacons.
      */
     private data class Cutoff(val believable: Long? = null, val ahead: Long? = null)
 
@@ -220,19 +220,35 @@ class MeshPicture(private val appName: String) {
     private fun isAhead(sentAt: Long, nowSeconds: Long) = sentAt > nowSeconds + MAX_CLOCK_SKEW_SECONDS
 
     /**
+     * Whether a message sent at [earlier] (far ahead when heard: [earlierAhead]) was sent before
+     * one at [later] ([laterAhead]), by the sender's clock, as far as the two can be compared.
+     *
+     * Times on the same footing (both believable, or both far ahead when heard) are compared as
+     * they are. Times on different footings are compared only when they're within
+     * [MAX_CLOCK_SKEW_SECONDS] of each other: then they're from one clock sitting near the edge
+     * of believable, and one message just crossed it (it was heard later, or the other was heard
+     * earlier). Further apart, they're from a clock that was set wrong and then put right, and
+     * the order of its two settings says nothing about which message came first.
+     */
+    private fun sentBefore(earlier: Long, earlierAhead: Boolean, later: Long, laterAhead: Boolean, orSame: Boolean): Boolean {
+        val before = if (orSame) earlier <= later else earlier < later
+        return before && (earlierAhead == laterAhead || later - earlier <= MAX_CLOCK_SKEW_SECONDS)
+    }
+
+    /**
      * Whether [message] is a B01 ("distress beacon active") that must not be shown: [sender] sent
      * it, by their clock ([sentAt], seconds), no later than their latest B03, or before the beacon
-     * already shown for them (issue #14). Only times on the same footing are compared ([Cutoff]).
+     * already shown for them (issue #14), as far as the times can be compared ([sentBefore]).
      */
     fun isLateBeacon(sender: MecpSender, message: Mecp.Message, sentAt: Long, nowSeconds: Long): Boolean = synchronized(mecpMarks) {
         if (BEACON_ON !in message.codes) return false
         val id = mecpSenderId(sender)
         val ahead = isAhead(sentAt, nowSeconds)
         val cutoff = beaconCancels[id]
-        val cancelledAt = if (ahead) cutoff?.ahead else cutoff?.believable
-        if (cancelledAt != null && sentAt <= cancelledAt) return true
+        cutoff?.believable?.let { if (sentBefore(sentAt, ahead, it, false, orSame = true)) return true }
+        cutoff?.ahead?.let { if (sentBefore(sentAt, ahead, it, true, orSame = true)) return true }
         val shown = mecpMarks[beaconUid(id)]
-        shown != null && BEACON_ON in shown.message.codes && shown.ahead == ahead && sentAt < shown.sentAt
+        shown != null && BEACON_ON in shown.message.codes && sentBefore(sentAt, ahead, shown.sentAt, shown.ahead, orSame = false)
     }
 
     /**
@@ -286,7 +302,7 @@ class MeshPicture(private val appName: String) {
             recordCancel(id, sentAt, ahead)
             val beacon = mecpMarks[beaconUid(id)] ?: continue
             // An old cancel heard again mustn't end a beacon sent after it.
-            if (beacon.ahead == ahead && sentAt < beacon.sentAt) continue
+            if (sentBefore(sentAt, ahead, beacon.sentAt, beacon.ahead, orSame = false)) continue
             val changed = beacon.copy(where = where, message = message, heardAt = nowSeconds, sentAt = sentAt, ahead = ahead)
             mecpMarks.remove(beacon.uid)
             mecpMarks[beacon.uid] = changed

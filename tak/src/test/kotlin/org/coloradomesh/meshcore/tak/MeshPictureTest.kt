@@ -397,4 +397,63 @@ class MeshPictureTest {
         // Only beacons are held back: other messages aren't.
         assertFalse(picture.isLateBeacon(ridge, Mecp.parse("MECP/0/M01 48.6520,20.1305")!!, sentAt = now - 10))
     }
+
+    @Test
+    fun aChannelBeaconHeardBeforeItsContactIsKnownIsStillTheirs() {
+        val picture = picture()
+        val posted = picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", beacon, now, now)!!
+        assertEquals("N:Ridge", posted.senderId)
+        // The contact arrives later; their "I am OK" by DM ends the same marker.
+        picture.putContact(contact('a', name = "Ridge"))
+        val ridge = MeshPicture.MecpSender("Ridge", "a".repeat(64))
+        val ended = picture.endBeacon(ridge, "in a direct message", iAmOk, now + 60, now + 60)
+        assertEquals(posted.uid, ended!!.uid)
+        assertEquals("K:" + "a".repeat(64), ended.senderId)
+        // A repeat of the beacon by DM keeps that uid, too.
+        assertEquals(posted.uid, picture.putMecp(ridge, "in a direct message", beacon, now + 120, now + 120)!!.uid)
+    }
+
+    @Test
+    fun aCancelKeptUnderANameBecomesTheContactsWhenTheyAreKnown() {
+        val picture = picture()
+        picture.endBeacon(MeshPicture.MecpSender("Ridge"), "on #emergency", iAmOk, now, sentAt = now)
+        picture.putContact(contact('a', name = "Ridge"))
+        assertTrue(picture.isLateBeacon(MeshPicture.MecpSender("Ridge", "a".repeat(64)), beacon, sentAt = now - 10))
+    }
+
+    @Test
+    fun aNameTwoContactsShareIsNotClaimed() {
+        val picture = picture()
+        val posted = picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", beacon, now, now)!!
+        val (first, _) = twoRidges(picture)
+        assertNull(picture.endBeacon(first, "in a direct message", iAmOk, now + 60, now + 60))
+        assertEquals("N:Ridge", picture.noteOnMecp(MeshPicture.MecpSender("Ridge"), "note", beaconFirst = true)!!.senderId)
+        assertEquals(posted.uid, picture.noteOnMecp(MeshPicture.MecpSender("Ridge"), "note", beaconFirst = true)!!.uid)
+    }
+
+    @Test
+    fun aDirectBeaconStaysItsSendersWhenTheirNameStopsBeingUnique() {
+        val picture = picture()
+        picture.putContact(contact('a', name = "Ridge"))
+        val ridge = MeshPicture.MecpSender("Ridge", "a".repeat(64))
+        val direct = picture.putMecp(ridge, "in a direct message", beacon, now, now)!!
+        picture.putContact(contact('b', name = "Ridge"))
+        assertEquals(direct.uid, picture.endBeacon(ridge, "in a direct message", iAmOk, now + 60, now + 60)!!.uid)
+    }
+
+    @Test
+    fun anOldCancelHeardAgainDoesNotEndANewerBeacon() {
+        val picture = picture()
+        val ridge = MeshPicture.MecpSender("Ridge", "a".repeat(64))
+        picture.putContact(contact('a', name = "Ridge"))
+        picture.putMecp(ridge, "in a direct message", beacon, now, sentAt = now)
+        picture.endBeacon(ridge, "in a direct message", iAmOk, now + 100, sentAt = now + 100)
+        assertNotNull(picture.putMecp(ridge, "in a direct message", beacon, now + 200, sentAt = now + 200))
+        // The B03 sent at +100 is heard again.
+        assertNull(picture.endBeacon(ridge, "in a direct message", iAmOk, now + 300, sentAt = now + 100))
+        val shown = picture.markers(now + 300).single { it.uid.startsWith("MECP-B-") }
+        assertTrue(shown.remarks!!.contains(Mecp.describe(beacon)))
+        // And it still holds back beacons sent before it.
+        assertTrue(picture.isLateBeacon(ridge, beacon, sentAt = now + 90))
+    }
 }

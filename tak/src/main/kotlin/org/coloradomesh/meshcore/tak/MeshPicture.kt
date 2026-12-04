@@ -66,12 +66,12 @@ class MeshPicture(private val appName: String) {
     private data class MecpMark(
         val uid: String,
         val sender: String,
-        /** Who sent it, as [mecpSenderId] tells senders apart. */
+        /** Who sent it, as [mecpSenderId] tells senders apart. Never changes. */
         val senderId: String,
         /** When the sender sent the message now shown, by their clock. */
         val sentAt: Long,
-        /** Heard under a name alone and given to the one contact with that name ([claimName]). */
-        val claimed: Boolean = false,
+        /** Whether [sentAt] was further ahead of this clock than [MAX_CLOCK_SKEW_SECONDS] when heard. */
+        val ahead: Boolean,
         /** Where it was heard, such as "on #emergency". */
         val where: String,
         val message: Mecp.Message,
@@ -83,11 +83,19 @@ class MeshPicture(private val appName: String) {
     )
 
     /**
-     * The latest B03 ("cancel beacon, I am OK") from each sender, by [mecpSenderId], by the
-     * sender's clock: a B01 sent before it is a late copy and must not bring the beacon back.
-     * Kept through [clear], oldest first, up to [MAX_CANCELS]. Locked on [mecpMarks].
+     * The latest B03 ("cancel beacon, I am OK") times for one sender identity, by the sender's
+     * clock: a B01 sent no later than one is a late copy and must not bring the beacon back.
+     * Times that were believable when heard and times from a clock far ahead are kept apart, and
+     * each only holds back beacons on the same footing, so a clock set wrong once can't silence
+     * the sender's later, right-time beacons, and sender order is compared on their own clock.
      */
-    private val beaconCancels = LinkedHashMap<String, Long>()
+    private data class Cutoff(val believable: Long? = null, val ahead: Long? = null)
+
+    /**
+     * [Cutoff]s by sender identity ([mecpSenderIds]). Kept through [clear], oldest first, up to
+     * [MAX_CANCELS]. Locked on [mecpMarks].
+     */
+    private val beaconCancels = LinkedHashMap<String, Cutoff>()
 
     /**
      * Who sent an MECP message: the [name] written with it, and the sender's public key when the
@@ -171,37 +179,6 @@ class MeshPicture(private val appName: String) {
 
     fun putContact(contact: Contact) {
         contacts[contact.publicKeyHex] = contact
-        synchronized(mecpMarks) { claimName(displayName(contact)) }
-    }
-
-    /**
-     * Keeps MECP markers heard under a name alone (on a channel) with the right sender as
-     * contacts arrive. Call holding the lock on [mecpMarks].
-     *
-     * - Once exactly one contact has [name], markers kept under that name become that contact's,
-     *   so a later direct message from them matches; a beacon cancel kept under the name is copied
-     *   to them too. Markers keep their uids, which the map already shows.
-     * - When a second contact with [name] arrives, markers given away by name go back to the name,
-     *   since it no longer shows which of them posted it. Those heard by direct message stay.
-     */
-    private fun claimName(name: String) {
-        val named = contacts.values.filter { displayName(it) == name }
-        val byName = "N:$name"
-        val sole = named.singleOrNull()
-        for ((uid, mark) in mecpMarks.entries.toList()) {
-            when {
-                sole != null && mark.senderId == byName ->
-                    mecpMarks[uid] = mark.copy(senderId = "K:${sole.publicKeyHex}", claimed = true)
-                named.size > 1 && mark.claimed && mark.sender == name ->
-                    mecpMarks[uid] = mark.copy(senderId = byName, claimed = false)
-            }
-        }
-        if (sole != null) {
-            beaconCancels[byName]?.let { cancelledAt ->
-                val to = "K:${sole.publicKeyHex}"
-                beaconCancels[to] = maxOf(cancelledAt, beaconCancels.remove(to) ?: Long.MIN_VALUE)
-            }
-        }
     }
 
     /** A tracked node reported [position], heard at [atSeconds] by this phone's clock. */
@@ -210,19 +187,29 @@ class MeshPicture(private val appName: String) {
     }
 
     /**
-     * The identity MECP markers are kept under, so two senders with the same name don't share or
-     * cancel each other's markers (issue #13).
-     *
-     * - A known key (a direct message from a contact) is the sender: "K:<key>".
-     * - A name alone (a channel) is the contact of that name when exactly one contact has it, so a
-     *   B01 sent on a channel and a B03 sent by direct message from the same person still match.
-     * - Otherwise the name: "N:<name>". A cancel by direct message from either of two contacts
-     *   with that name doesn't touch it, since it can't show which of them posted it.
+     * The identity an MECP message is kept under: "K:<key>" when the mesh shows the sender's key
+     * (a direct message), "N:<name>" when it shows only a name (a channel). It never changes once
+     * a marker has it, so two contacts with one name never share a marker (issue #13).
      */
-    fun mecpSenderId(sender: MecpSender): String {
-        sender.publicKeyHex?.let { return "K:$it" }
-        val named = contacts.values.filter { displayName(it) == sender.name }
-        return named.singleOrNull()?.let { "K:${it.publicKeyHex}" } ?: "N:${sender.name}"
+    fun mecpSenderId(sender: MecpSender): String =
+        sender.publicKeyHex?.let { "K:$it" } ?: "N:${sender.name}"
+
+    /**
+     * Every identity [sender]'s messages are about: their own ([mecpSenderId]) and, when exactly
+     * one contact has their name, that contact's other one. So a beacon posted on a channel by the
+     * only "Ridge" can be ended by Ridge's "I am OK" by direct message, while under a name two
+     * contacts share, neither touches what was posted under the name. Decided when asked, from the
+     * contacts known then; markers keep their own identity.
+     */
+    fun mecpSenderIds(sender: MecpSender): Set<String> {
+        val own = mecpSenderId(sender)
+        val sole = contacts.values.filter { displayName(it) == sender.name }.singleOrNull()
+        return when {
+            sole == null -> setOf(own)
+            sender.publicKeyHex == null -> setOf(own, "K:${sole.publicKeyHex}")
+            sole.publicKeyHex == sender.publicKeyHex -> setOf(own, "N:${sender.name}")
+            else -> setOf(own)
+        }
     }
 
     private fun keyOf(senderId: String): String? = senderId.takeIf { it.startsWith("K:") }?.removePrefix("K:")
@@ -230,13 +217,22 @@ class MeshPicture(private val appName: String) {
     private fun place(mark: MecpMark) =
         MecpPlace(mark.uid, mark.sender, mark.latitude, mark.longitude, mark.senderId, keyOf(mark.senderId))
 
+    private fun isAhead(sentAt: Long, nowSeconds: Long) = sentAt > nowSeconds + MAX_CLOCK_SKEW_SECONDS
+
     /**
-     * Whether [message] is a B01 ("distress beacon active") that [sender] sent, by their clock
-     * ([sentAt], seconds), no later than their latest B03: a late or replayed copy, which must not
-     * bring a cancelled beacon back (issue #14). A B01 sent after the cancel isn't late.
+     * Whether [message] is a B01 ("distress beacon active") that must not be shown: [sender] sent
+     * it, by their clock ([sentAt], seconds), no later than their latest B03, or before the beacon
+     * already shown for them (issue #14). Only times on the same footing are compared ([Cutoff]).
      */
-    fun isLateBeacon(sender: MecpSender, message: Mecp.Message, sentAt: Long): Boolean = synchronized(mecpMarks) {
-        BEACON_ON in message.codes && (beaconCancels[mecpSenderId(sender)]?.let { sentAt <= it } ?: false)
+    fun isLateBeacon(sender: MecpSender, message: Mecp.Message, sentAt: Long, nowSeconds: Long): Boolean = synchronized(mecpMarks) {
+        if (BEACON_ON !in message.codes) return false
+        val id = mecpSenderId(sender)
+        val ahead = isAhead(sentAt, nowSeconds)
+        val cutoff = beaconCancels[id]
+        val cancelledAt = if (ahead) cutoff?.ahead else cutoff?.believable
+        if (cancelledAt != null && sentAt <= cancelledAt) return true
+        val shown = mecpMarks[beaconUid(id)]
+        shown != null && BEACON_ON in shown.message.codes && shown.ahead == ahead && sentAt < shown.sentAt
     }
 
     /**
@@ -250,22 +246,17 @@ class MeshPicture(private val appName: String) {
      * [sentAt] is when the sender sent it, by their clock, in seconds.
      */
     fun putMecp(sender: MecpSender, where: String, message: Mecp.Message, nowSeconds: Long, sentAt: Long): MecpPlace? = synchronized(mecpMarks) {
-        if (isLateBeacon(sender, message, sentAt)) return null
+        if (isLateBeacon(sender, message, sentAt, nowSeconds)) return null
         val id = mecpSenderId(sender)
-        // A beacon keeps the uid it was first shown under, even if its sender was known only by
-        // name then ([claimName]).
-        val uid = if (BEACON_ON in message.codes) beaconOf(id)?.uid ?: beaconUid(id) else "MECP-${digest("$id|${message.raw}")}"
+        val uid = if (BEACON_ON in message.codes) beaconUid(id) else "MECP-${digest("$id|${message.raw}")}"
         val lat = message.latitude ?: return null
         val lon = message.longitude ?: return null
         mecpMarks.remove(uid)
         // Expired markers go first, so the limit below never drops a live message to keep a stale one.
         dropExpiredMecp(nowSeconds)
         val mark = MecpMark(
-            uid = uid, sender = sender.name, senderId = id, sentAt = bounded(sentAt, nowSeconds), where = where,
-            message = message, latitude = lat, longitude = lon, heardAt = nowSeconds,
-            // Given to a contact by name alone, not by a key the message carried: undone if the
-            // name stops being one contact's ([claimName]).
-            claimed = sender.publicKeyHex == null && id.startsWith("K:"),
+            uid = uid, sender = sender.name, senderId = id, sentAt = sentAt, ahead = isAhead(sentAt, nowSeconds),
+            where = where, message = message, latitude = lat, longitude = lon, heardAt = nowSeconds,
         )
         mecpMarks[uid] = mark
         while (mecpMarks.size > MAX_MECP_MARKS) evictOne()
@@ -284,29 +275,43 @@ class MeshPicture(private val appName: String) {
 
     /**
      * "Cancel beacon, I am OK" (B03) from [sender], whose identity is known, sent at [sentAt] by
-     * their clock: their beacon marker now shows the cancel, in its place, and a B01 they sent
-     * before this no longer counts. Returns the marker, or null when they had no beacon on the
-     * map, or their beacon was sent after this cancel (a late copy of an old cancel).
+     * their clock: the beacons [sender] answers for ([mecpSenderIds]) now show the cancel, in
+     * their place, and a B01 sent before it no longer counts. A beacon sent after the cancel, on
+     * the same footing, stays. Returns the markers changed.
      */
-    fun endBeacon(sender: MecpSender, where: String, message: Mecp.Message, nowSeconds: Long, sentAt: Long): MecpPlace? = synchronized(mecpMarks) {
-        val id = mecpSenderId(sender)
-        val cancelledAt = bounded(sentAt, nowSeconds)
-        val latest = maxOf(cancelledAt, beaconCancels.remove(id) ?: Long.MIN_VALUE)
-        beaconCancels[id] = latest
-        while (beaconCancels.size > MAX_CANCELS) beaconCancels.remove(beaconCancels.keys.first())
-        val beacon = beaconOf(id) ?: return null
-        // An old cancel heard again mustn't end a beacon sent after it.
-        if (cancelledAt < beacon.sentAt) return null
-        val ended = beacon.copy(where = where, message = message, heardAt = nowSeconds, sentAt = cancelledAt)
-        mecpMarks.remove(beacon.uid)
-        mecpMarks[beacon.uid] = ended
-        place(ended)
+    fun endBeacon(sender: MecpSender, where: String, message: Mecp.Message, nowSeconds: Long, sentAt: Long): List<MecpPlace> = synchronized(mecpMarks) {
+        val ahead = isAhead(sentAt, nowSeconds)
+        val ended = ArrayList<MecpPlace>()
+        for (id in mecpSenderIds(sender)) {
+            recordCancel(id, sentAt, ahead)
+            val beacon = mecpMarks[beaconUid(id)] ?: continue
+            // An old cancel heard again mustn't end a beacon sent after it.
+            if (beacon.ahead == ahead && sentAt < beacon.sentAt) continue
+            val changed = beacon.copy(where = where, message = message, heardAt = nowSeconds, sentAt = sentAt, ahead = ahead)
+            mecpMarks.remove(beacon.uid)
+            mecpMarks[beacon.uid] = changed
+            ended.add(place(changed))
+        }
+        ended
     }
 
-    /** "Ignore previous, sent in error" (D04) from [sender], whose identity is known: drop their latest marker. */
+    private fun recordCancel(id: String, sentAt: Long, ahead: Boolean) {
+        val was = beaconCancels.remove(id) ?: Cutoff()
+        beaconCancels[id] = if (ahead) {
+            was.copy(ahead = maxOf(sentAt, was.ahead ?: Long.MIN_VALUE))
+        } else {
+            was.copy(believable = maxOf(sentAt, was.believable ?: Long.MIN_VALUE))
+        }
+        while (beaconCancels.size > MAX_CANCELS) beaconCancels.remove(beaconCancels.keys.first())
+    }
+
+    /**
+     * "Ignore previous, sent in error" (D04) from [sender], whose identity is known: drop the
+     * latest marker among those they answer for ([mecpSenderIds]).
+     */
     fun forgetLatestMecp(sender: MecpSender): MecpPlace? = synchronized(mecpMarks) {
-        val id = mecpSenderId(sender)
-        val latest = mecpMarks.values.lastOrNull { it.senderId == id } ?: return null
+        val ids = mecpSenderIds(sender)
+        val latest = mecpMarks.values.lastOrNull { it.senderId in ids } ?: return null
         mecpMarks.remove(latest.uid)
         place(latest)
     }
@@ -316,26 +321,15 @@ class MeshPicture(private val appName: String) {
      * for a cancel that cannot be trusted. Returns the marker noted, or null when there is none.
      */
     fun noteOnMecp(sender: MecpSender, note: String, beaconFirst: Boolean): MecpPlace? = synchronized(mecpMarks) {
-        val id = mecpSenderId(sender)
-        val mark = (if (beaconFirst) beaconOf(id) else null)
-            ?: mecpMarks.values.lastOrNull { it.senderId == id } ?: return null
+        val ids = mecpSenderIds(sender)
+        val mark = (if (beaconFirst) ids.firstNotNullOfOrNull { mecpMarks[beaconUid(it)] } else null)
+            ?: mecpMarks.values.lastOrNull { it.senderId in ids } ?: return null
         val noted = mark.copy(notes = (mark.notes + note).takeLast(MAX_NOTES))
         mecpMarks[mark.uid] = noted
         place(noted)
     }
 
     private fun beaconUid(senderId: String) = "MECP-B-${digest(senderId)}"
-
-    /**
-     * A sender's timestamp, kept no later than a little past now by this clock: a sender whose
-     * clock runs far ahead must not, with one cancel, hold back every beacon they send afterwards
-     * with the right time, or, with one beacon, make every right-time cancel look older than it.
-     */
-    private fun bounded(sentAt: Long, nowSeconds: Long) = minOf(sentAt, nowSeconds + MAX_CLOCK_SKEW_SECONDS)
-
-    /** [senderId]'s beacon marker, active or ended, if shown. Call holding the lock on [mecpMarks]. */
-    private fun beaconOf(senderId: String): MecpMark? =
-        mecpMarks.values.firstOrNull { it.senderId == senderId && it.uid.startsWith(BEACON_PREFIX) }
 
     /** The companion whose name is [name], so an alert can name the node it is about. */
     fun companionNamed(name: String): Contact? =
@@ -648,9 +642,7 @@ class MeshPicture(private val appName: String) {
         private const val MAX_MECP_MARKS = 50
         private const val MAX_NOTES = 5
 
-        private const val BEACON_PREFIX = "MECP-B-"
-
-        /** How far ahead of this clock a sender's timestamp is believed. */
+        /** How far ahead of this clock a sender's timestamp is believable. */
         private const val MAX_CLOCK_SKEW_SECONDS = 600L
 
         /** Senders whose latest beacon cancel is remembered. */

@@ -9,6 +9,7 @@ import org.coloradomesh.meshcore.protocol.Position
 import org.coloradomesh.meshcore.protocol.SelfInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -237,7 +238,7 @@ class MeshPictureTest {
         val picture = picture()
         val message = Mecp.parse("MECP/0/M01 M07 2pax P05 48.6520,20.1305")
         assertNotNull(message)
-        val place = picture.putMecp("Ridge", "on #emergency", message!!, now)
+        val place = picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", message!!, now, now)
         assertNotNull(place)
         val marker = picture.markers(now).single { it.uid == place!!.uid }
         assertEquals(CotEvents.SPOT_TYPE, marker.cotType)
@@ -254,7 +255,7 @@ class MeshPictureTest {
         val picture = picture()
         val message = Mecp.parse("MECP/3/D03")
         assertNotNull(message)
-        assertNull(picture.putMecp("Ridge", "on #emergency", message!!, now))
+        assertNull(picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", message!!, now, now))
     }
 
     @Test
@@ -264,13 +265,13 @@ class MeshPictureTest {
         for (i in 1..50) {
             val mayday = Mecp.parse("MECP/0/M01 48.6520,20.1305")
             assertNotNull(mayday)
-            assertNotNull(picture.putMecp("Sender $i", "on #emergency", mayday!!, now))
+            assertNotNull(picture.putMecp(MeshPicture.MecpSender("Sender $i"), "on #emergency", mayday!!, now, now))
         }
         // A day and an hour later, without the map being refreshed in between, a ROUTINE message arrives.
         val later = now + 25 * 3_600
         val routine = Mecp.parse("MECP/3/M01 48.6520,20.1305")
         assertNotNull(routine)
-        val place = picture.putMecp("Ridge", "on #emergency", routine!!, later)
+        val place = picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", routine!!, later, later)
         assertNotNull(place)
         assertEquals(listOf(place!!.uid), picture.markers(later).map { it.uid })
     }
@@ -303,9 +304,221 @@ class MeshPictureTest {
     fun aMarkerTheLimitDropsAtOnceIsNotReported() {
         val picture = picture()
         val mayday = Mecp.parse("MECP/0/M01 48.6520,20.1305")!!
-        for (i in 1..50) assertNotNull(picture.putMecp("Sender $i", "on #emergency", mayday, now))
+        for (i in 1..50) assertNotNull(picture.putMecp(MeshPicture.MecpSender("Sender $i"), "on #emergency", mayday, now, now))
         val routine = Mecp.parse("MECP/3/M01 48.6520,20.1305")!!
-        assertNull(picture.putMecp("Ridge", "on #emergency", routine, now))
+        assertNull(picture.putMecp(MeshPicture.MecpSender("Ridge"), "on #emergency", routine, now, now))
         assertEquals(50, picture.markers(now).size)
+    }
+
+    // --- MECP senders (issue #13) and late beacons (issue #14) ---------------------------------
+
+    private val beacon = Mecp.parse("MECP/0/B01 48.6520,20.1305")!!
+    private val iAmOk = Mecp.parse("MECP/0/B03")!!
+    private val ridgeA = MeshPicture.MecpSender("Ridge", "a".repeat(64))
+    private val ridgeB = MeshPicture.MecpSender("Ridge", "b".repeat(64))
+    private val ridgeOnChannel = MeshPicture.MecpSender("Ridge")
+
+    private fun twoRidges(picture: MeshPicture) {
+        picture.putContact(contact('a', name = "Ridge"))
+        picture.putContact(contact('b', name = "Ridge"))
+    }
+
+    private fun shownBeacon(picture: MeshPicture, at: Long) = picture.markers(at).single { it.uid.startsWith("MECP-B-") }
+
+    @Test
+    fun twoContactsWithOneNameKeepTheirOwnBeacons() {
+        val picture = picture()
+        twoRidges(picture)
+        val one = picture.putMecp(ridgeA, "in a direct message", beacon, now, now)!!
+        val two = picture.putMecp(ridgeB, "in a direct message", beacon, now, now)!!
+        assertNotEquals(one.uid, two.uid)
+        assertEquals("a".repeat(64), one.senderKey)
+        assertEquals(listOf(two.uid), picture.endBeacon(ridgeB, "in a direct message", iAmOk, now + 60, now + 60).map { it.uid })
+        val markers = picture.markers(now + 60).associateBy { it.uid }
+        assertTrue(markers.getValue(one.uid).remarks!!.contains(Mecp.describe(beacon)))
+        assertTrue(markers.getValue(two.uid).remarks!!.contains(Mecp.describe(iAmOk)))
+    }
+
+    @Test
+    fun aD04TakesOnlyItsOwnSendersMarker() {
+        val picture = picture()
+        twoRidges(picture)
+        val one = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/0/M01 48.6520,20.1305")!!, now, now)!!
+        picture.putMecp(ridgeB, "in a direct message", Mecp.parse("MECP/1/M01 48.6520,20.1305")!!, now, now)
+        assertEquals(one.uid, picture.forgetLatestMecp(ridgeA)!!.uid)
+        assertNull(picture.forgetLatestMecp(ridgeA))
+    }
+
+    @Test
+    fun aChannelBeaconIsEndedByTheOnlyContactWithThatName() {
+        val picture = picture()
+        // The beacon may come before the contact is known: it's decided when the cancel comes.
+        val posted = picture.putMecp(ridgeOnChannel, "on #emergency", beacon, now, now)!!
+        assertEquals("N:Ridge", posted.senderId)
+        picture.putContact(contact('a', name = "Ridge"))
+        assertEquals(listOf(posted.uid), picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 60, now + 60).map { it.uid })
+    }
+
+    @Test
+    fun aChannelBeaconUnderASharedNameIsNotCancelledByEitherContact() {
+        val picture = picture()
+        picture.putContact(contact('a', name = "Ridge"))
+        val posted = picture.putMecp(ridgeOnChannel, "on #emergency", beacon, now, now)!!
+        // A second Ridge arrives, whatever the order: neither can cancel it now.
+        picture.putContact(contact('b', name = "Ridge"))
+        assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 60, now + 60).isEmpty())
+        assertNull(picture.forgetLatestMecp(ridgeA))
+        assertEquals(posted.uid, picture.noteOnMecp(ridgeOnChannel, "not acted on", beaconFirst = true)!!.uid)
+    }
+
+    @Test
+    fun aDirectBeaconAndAChannelBeaconNeverShareAMarker() {
+        val picture = picture()
+        twoRidges(picture)
+        val posted = picture.putMecp(ridgeOnChannel, "on #emergency", beacon, now, now)!!
+        val direct = picture.putMecp(ridgeA, "in a direct message", beacon, now + 10, now + 10)!!
+        assertNotEquals(posted.uid, direct.uid)
+        assertEquals(2, picture.markers(now + 10).count { it.uid.startsWith("MECP-B-") })
+    }
+
+    @Test
+    fun aLateBeaconDoesNotBringBackACancelledOne() {
+        val picture = picture()
+        picture.putContact(contact('a', name = "Ridge"))
+        picture.putMecp(ridgeA, "in a direct message", beacon, now, sentAt = now)
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 120, sentAt = now + 100)
+        assertTrue(picture.isLateBeacon(ridgeA, beacon, sentAt = now + 50, nowSeconds = now + 180))
+        assertNull(picture.putMecp(ridgeA, "in a direct message", beacon, now + 180, sentAt = now + 50))
+        assertTrue(shownBeacon(picture, now + 180).remarks!!.contains(Mecp.describe(iAmOk)))
+        assertNotNull(picture.putMecp(ridgeA, "in a direct message", beacon, now + 240, sentAt = now + 200))
+        assertTrue(shownBeacon(picture, now + 240).remarks!!.contains(Mecp.describe(beacon)))
+    }
+
+    @Test
+    fun aDirectCancelHoldsBackALateChannelCopyFromTheOnlyRidge() {
+        val picture = picture()
+        picture.putContact(contact('a', name = "Ridge"))
+        picture.putMecp(ridgeOnChannel, "on #emergency", beacon, now, sentAt = now)
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 120, sentAt = now + 100)
+        assertNull(picture.putMecp(ridgeOnChannel, "on #emergency", beacon, now + 180, sentAt = now + 50))
+    }
+
+    @Test
+    fun anOlderBeaconRepeatDoesNotReplaceANewerOne() {
+        val picture = picture()
+        picture.putMecp(ridgeA, "in a direct message", beacon, now, sentAt = now + 300)
+        assertNull(picture.putMecp(ridgeA, "in a direct message", beacon, now + 10, sentAt = now + 200))
+        // So a cancel sent between them doesn't end it.
+        assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 20, sentAt = now + 250).isEmpty())
+    }
+
+    @Test
+    fun anOldCancelHeardAgainDoesNotEndANewerBeacon() {
+        val picture = picture()
+        picture.putMecp(ridgeA, "in a direct message", beacon, now, sentAt = now)
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 100, sentAt = now + 100)
+        assertNotNull(picture.putMecp(ridgeA, "in a direct message", beacon, now + 200, sentAt = now + 200))
+        assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 300, sentAt = now + 100).isEmpty())
+        assertTrue(shownBeacon(picture, now + 300).remarks!!.contains(Mecp.describe(beacon)))
+        assertTrue(picture.isLateBeacon(ridgeA, beacon, sentAt = now + 90, nowSeconds = now + 300))
+    }
+
+    @Test
+    fun aCancelIsRememberedThroughClear() {
+        val picture = picture()
+        assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now, sentAt = now).isEmpty())
+        picture.clear()
+        assertTrue(picture.isLateBeacon(ridgeA, beacon, sentAt = now - 10, nowSeconds = now))
+        assertFalse(picture.isLateBeacon(ridgeA, Mecp.parse("MECP/0/M01 48.6520,20.1305")!!, sentAt = now - 10, nowSeconds = now))
+    }
+
+    @Test
+    fun aClockFarAheadCannotSilenceRightTimeBeacons() {
+        val picture = picture()
+        val yearAhead = now + 365L * 24 * 3600
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now, sentAt = yearAhead)
+        assertFalse(picture.isLateBeacon(ridgeA, beacon, sentAt = now + 5, nowSeconds = now + 10))
+        assertNotNull(picture.putMecp(ridgeA, "in a direct message", beacon, now + 10, sentAt = now + 5))
+    }
+
+    @Test
+    fun aClockFarAheadStillKeepsItsOwnOrder() {
+        val picture = picture()
+        val t = now + 10_000
+        // A cancel and an older beacon, both from a clock far ahead, in either order.
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now, sentAt = t)
+        assertTrue(picture.isLateBeacon(ridgeA, beacon, sentAt = t - 10, nowSeconds = now + 10))
+        val other = MeshPicture.MecpSender("Peak", "c".repeat(64))
+        val shown = picture.putMecp(other, "in a direct message", beacon, now, sentAt = t)!!
+        assertTrue(picture.endBeacon(other, "in a direct message", iAmOk, now + 10, sentAt = t - 10).isEmpty())
+        assertTrue(picture.markers(now + 10).single { it.uid == shown.uid }.remarks!!.contains(Mecp.describe(beacon)))
+    }
+
+    @Test
+    fun aRightTimeCancelEndsABeaconFromAClockFarAhead() {
+        val picture = picture()
+        val posted = picture.putMecp(ridgeA, "in a direct message", beacon, now, sentAt = now + 365L * 24 * 3600)!!
+        assertEquals(listOf(posted.uid), picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 900, sentAt = now + 900).map { it.uid })
+    }
+
+    @Test
+    fun cancelsAreCapped() {
+        val picture = picture()
+        for (i in 0 until 250) picture.endBeacon(MeshPicture.MecpSender("S$i", "%064x".format(i)), "dm", iAmOk, now, now)
+        // The oldest are forgotten: sender 0's cancel no longer holds anything back.
+        assertFalse(picture.isLateBeacon(MeshPicture.MecpSender("S0", "%064x".format(0)), beacon, now - 10, now))
+        assertTrue(picture.isLateBeacon(MeshPicture.MecpSender("S249", "%064x".format(249)), beacon, now - 10, now))
+    }
+
+    @Test
+    fun aDelayedBeaconCannotSlipUnderACancelAtTheTenMinuteEdge() {
+        val picture = picture()
+        // A clock 610 s ahead: the cancel is far ahead when heard, the older beacon just isn't.
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now, sentAt = now + 610)
+        assertTrue(picture.isLateBeacon(ridgeA, beacon, sentAt = now + 609, nowSeconds = now + 10))
+        // Heard together, either side of the edge.
+        val other = MeshPicture.MecpSender("Peak", "c".repeat(64))
+        picture.endBeacon(other, "in a direct message", iAmOk, now, sentAt = now + 601)
+        assertTrue(picture.isLateBeacon(other, beacon, sentAt = now + 600, nowSeconds = now))
+    }
+
+    @Test
+    fun anOldCancelAtTheEdgeDoesNotEndANewerBeacon() {
+        val picture = picture()
+        // The beacon is far ahead when heard; an older cancel, heard later, is just believable.
+        val shown = picture.putMecp(ridgeA, "in a direct message", beacon, now, sentAt = now + 610)!!
+        assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 10, sentAt = now + 605).isEmpty())
+        assertTrue(picture.markers(now + 10).single { it.uid == shown.uid }.remarks!!.contains(Mecp.describe(beacon)))
+    }
+
+    @Test
+    fun aReplayedCancelDoesNotEndABeaconSentAfterAClockFix() {
+        val picture = picture()
+        val yearAhead = now + 365L * 24 * 3600
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now, sentAt = yearAhead)
+        val shown = picture.putMecp(ridgeA, "in a direct message", beacon, now + 10, sentAt = now + 5)!!
+        // The year-ahead cancel is heard again.
+        assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 20, sentAt = yearAhead).isEmpty())
+        assertTrue(picture.markers(now + 20).single { it.uid == shown.uid }.remarks!!.contains(Mecp.describe(beacon)))
+    }
+
+    @Test
+    fun aReplayedFarAheadBeaconStaysCancelled() {
+        val picture = picture()
+        val yearAhead = now + 365L * 24 * 3600
+        picture.putMecp(ridgeA, "in a direct message", beacon, now, sentAt = yearAhead)
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 900, sentAt = now + 900)
+        assertTrue(picture.isLateBeacon(ridgeA, beacon, sentAt = yearAhead, nowSeconds = now + 950))
+        assertNull(picture.putMecp(ridgeA, "in a direct message", beacon, now + 950, sentAt = yearAhead))
+        // A genuinely newer beacon still shows.
+        assertNotNull(picture.putMecp(ridgeA, "in a direct message", beacon, now + 1000, sentAt = now + 1000))
+    }
+
+    @Test
+    fun aFarAheadCancelDoesNotHideANearerOne() {
+        val picture = picture()
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now, sentAt = now + 10_000)
+        picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 10, sentAt = now + 620)
+        assertTrue(picture.isLateBeacon(ridgeA, beacon, sentAt = now + 619, nowSeconds = now + 20))
     }
 }

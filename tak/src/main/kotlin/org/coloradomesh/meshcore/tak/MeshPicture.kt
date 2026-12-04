@@ -122,7 +122,10 @@ class MeshPicture(private val appName: String) {
 
     /**
      * An MECP marker's uid and place, for raising or cancelling an alert about it. [senderId] tells
-     * senders apart ([mecpSenderId]); [senderKey] is the sender's public key, when known.
+     * senders apart ([mecpSenderId]); [senderKey] is the sender's public key, when known. [sentAt]
+     * is when the message shown was sent, by the sender's clock, and [ahead] whether that was far
+     * ahead of this clock when heard ([isMecpTimeAhead]): with them, [mecpCancelReaches] tells
+     * whether a later cancel is newer than the message an alert was raised for.
      */
     data class MecpPlace(
         val uid: String,
@@ -131,6 +134,8 @@ class MeshPicture(private val appName: String) {
         val longitude: Double,
         val senderId: String = "N:$sender",
         val senderKey: String? = null,
+        val sentAt: Long = Long.MIN_VALUE,
+        val ahead: Boolean = false,
     )
 
     /** Public keys of the companions being tracked. */
@@ -232,9 +237,25 @@ class MeshPicture(private val appName: String) {
     private fun keyOf(senderId: String): String? = senderId.takeIf { it.startsWith("K:") }?.removePrefix("K:")
 
     private fun place(mark: MecpMark) =
-        MecpPlace(mark.uid, mark.sender, mark.latitude, mark.longitude, mark.senderId, keyOf(mark.senderId))
+        MecpPlace(mark.uid, mark.sender, mark.latitude, mark.longitude, mark.senderId, keyOf(mark.senderId), mark.sentAt, mark.ahead)
 
     private fun isAhead(sentAt: Long, nowSeconds: Long) = sentAt > nowSeconds + MAX_CLOCK_SKEW_SECONDS
+
+    /**
+     * Whether a sender's time [sentAt] is far ahead of this clock at [nowSeconds], as MECP times
+     * are judged: for an app building its own [MecpPlace] (an alert with no marker, say).
+     */
+    fun isMecpTimeAhead(sentAt: Long, nowSeconds: Long): Boolean = isAhead(sentAt, nowSeconds)
+
+    /**
+     * Whether a cancel (B03 or D04) sent at [sentAt], heard at [nowSeconds], reaches the message
+     * [place] shows: false when that message was sent after the cancel, as far as the times can be
+     * compared ([sentBefore]), so an older cancel heard late doesn't clear a newer MAYDAY's alert.
+     * Apps check it before cancelling an alert; which senders a cancel reaches is
+     * [mecpSenderIds].
+     */
+    fun mecpCancelReaches(place: MecpPlace, sentAt: Long, nowSeconds: Long): Boolean =
+        !sentBefore(sentAt, isAhead(sentAt, nowSeconds), place.sentAt, place.ahead, orSame = false)
 
     /**
      * Whether a message sent at [earlier] (far ahead when heard: [earlierAhead]) was sent before
@@ -257,6 +278,10 @@ class MeshPicture(private val appName: String) {
      * it, by their clock ([sentAt], seconds), no later than their latest B03, or before the beacon
      * already shown for them (issue #14), as far as the times can be compared ([sentBefore]); or
      * it is a copy of a B01 already shown.
+     *
+     * "Before the beacon already shown" counts only for a sender known by key. On a channel anyone
+     * can write any name with any time, so a forged beacon timed a little ahead must not hold back
+     * the real sender's beacons; channel beacons simply replace each other.
      */
     fun isLateBeacon(sender: MecpSender, message: Mecp.Message, sentAt: Long, nowSeconds: Long): Boolean = synchronized(mecpMarks) {
         if (BEACON_ON !in message.codes) return false
@@ -265,6 +290,7 @@ class MeshPicture(private val appName: String) {
         val ahead = isAhead(sentAt, nowSeconds)
         val cancels = beaconCancels[id].orEmpty()
         if (cancels.any { sentBefore(sentAt, ahead, it.sentAt, it.ahead, orSame = true) }) return true
+        if (sender.publicKeyHex == null) return false
         val shown = mecpMarks[beaconUid(id)]
         shown != null && BEACON_ON in shown.message.codes && sentBefore(sentAt, ahead, shown.sentAt, shown.ahead, orSame = false)
     }

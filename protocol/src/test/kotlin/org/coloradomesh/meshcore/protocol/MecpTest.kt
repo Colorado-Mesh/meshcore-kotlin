@@ -55,7 +55,7 @@ class MecpTest {
     fun aBeaconWithTimeCallsignAndReference() {
         assertEquals(
             "🆘 MAYDAY: Automated distress beacon active — sender may be unresponsive · Injury · At GPS coordinates · " +
-                "48.6500, 20.1300 · 14:30 sender's time · incident #A1 · callsign W0RMT · in English",
+                "48.6500, 20.1300 · 14:30 sender's time · incident #a1 · callsign W0RMT · in English",
             describe("MECP/0/B01 M01 P05 48.65,20.13 @1430 #A1 ~W0RMT @en"),
         )
     }
@@ -191,7 +191,7 @@ class MecpTest {
         assertEquals("0630", m.time)
         assertEquals("VK2/OK1ABC/P", m.callsign)
         assertEquals("zh-cn", m.language)
-        assertEquals("base_camp", m.reference)
+        assertEquals("base-camp", m.reference)
         assertNull(m.remainder)
     }
 
@@ -283,8 +283,71 @@ class MecpTest {
 
     @Test
     fun theTableHasEveryCode() {
-        assertEquals(109, MecpCodes.CODES.size)
+        assertEquals(120, MecpCodes.CODES.size)
         assertEquals(12, MecpCodes.CATEGORIES.size)
         assertTrue(MecpCodes.CODES.keys.all { it[0] in MecpCodes.CATEGORIES })
+    }
+
+    @Test
+    fun theCodesAddedIn150() {
+        assertEquals("🆘 MAYDAY: Heat stroke · Medical evacuation needed · 2 people",
+            describe("MECP/0/M17 M20 2pax"))
+        assertEquals("⚠️ SAFETY: Tornado · Power line / tower down", describe("MECP/2/W07 T20"))
+        assertEquals("ℹ️ ROUTINE: End of test", describe("MECP/3/D05"))
+        assertFalse(Mecp.parse("MECP/3/D05")!!.isDrill)
+    }
+
+    @Test
+    fun coordinatesAndTimesAreNotHeadCounts() {
+        val sos = Mecp.parse("MECP/0/M01 47.3769,8.5417 pax")!!
+        assertNull(sos.people)
+        assertEquals(8.5417, sos.longitude!!, 1e-9)
+        assertEquals("pax", sos.remainder)
+        val time = Mecp.parse("MECP/1/S01 @6:30 pax")!!
+        assertEquals("0630", time.time)
+        assertNull(time.people)
+        assertNull(Mecp.parse("MECP/1/S01 1.5 pax")!!.people)
+        assertNull(Mecp.parse("MECP/1/S01 14:05 pax")!!.people)
+        assertEquals(4, Mecp.parse("MECP/1/S01 @06:30 4 pax")!!.people)
+    }
+
+    @Test
+    fun aClockTimeIsNotAnEta() {
+        val m = Mecp.parse("MECP/2/R03 14:30")!!
+        assertNull(m.etaMinutes)
+        assertEquals("14:30", m.remainder)
+        assertNull(Mecp.parse("MECP/2/R03 14:30h")!!.etaMinutes)
+        assertEquals(45, Mecp.parse("MECP/2/R03 45: on the way")!!.etaMinutes)
+    }
+
+    @Test
+    fun aPrivateUseMessageNamesItsApp() {
+        val m = Mecp.parse("MECP/2/U04 rem #site-a")!!
+        assertEquals("rem", m.appDesignator)
+        assertEquals("site-a", m.reference)
+        assertNull(m.remainder)
+        assertEquals("⚠️ SAFETY: private-use code U04 · incident #site-a · app rem", Mecp.describe(m))
+        assertNull(Mecp.parse("MECP/3/L01 rem running late")!!.appDesignator)
+        assertNull(Mecp.parse("MECP/2/U04 #site-a rem")!!.appDesignator)
+    }
+
+    @Test
+    fun referencesAndCallsignsIn150Form() {
+        assertEquals("base-camp", Mecp.parse("MECP/2/C08 #Base_Camp")!!.reference)
+        assertEquals("day-2", Mecp.parse("MECP/2/C08 #day--2")!!.reference)
+        val hut = Mecp.parse("MECP/2/C08 #_hut")!!
+        assertNull(hut.reference)
+        assertEquals("#_hut", hut.remainder)
+        val call = Mecp.parse("MECP/3/L20 ~/OK1ABC")!!
+        assertNull(call.callsign)
+        assertEquals("~/OK1ABC", call.remainder)
+    }
+
+    @Test
+    fun manySeparatorsDoNotOverflowTheStack() {
+        val tag = "#a" + "-b".repeat(20_000)
+        assertEquals(tag.drop(1), Mecp.parse("MECP/2/C08 $tag")!!.reference)
+        val call = "~A" + "/B".repeat(20_000)
+        assertNull(Mecp.parse("MECP/3/L20 $call")!!.callsign)
     }
 }

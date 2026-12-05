@@ -3,9 +3,11 @@ package org.coloradomesh.meshcore.protocol
 /**
  * The English MECP code table: what each code means, and the severity and category names.
  *
- * From the MECP project's `languages/en.json` (github.com/mecp-org/MECP, tag v1.4.0, protocol
- * version 1.4.0, 109 codes), by the MECP contributors, licensed CC BY 4.0
+ * From the MECP project's `languages/en.json` (github.com/mecp-org/MECP, tag v1.5.0, protocol
+ * version 1.5.0, 120 codes), by the MECP contributors, licensed CC BY 4.0
  * (creativecommons.org/licenses/by/4.0). Copied unchanged. The protocol itself is CC0.
+ *
+ * Letter `U` is private use and has no meanings here (§6.5); [Mecp.codeMeanings] says so.
  */
 internal object MecpCodes {
     /** Severity 0 to 3, as MECP names them. */
@@ -43,6 +45,10 @@ internal object MecpCodes {
         "M14" to "Persons located alive",
         "M15" to "Area searched, no victims found",
         "M16" to "Medical supply drop needed",
+        "M17" to "Heat stroke",
+        "M18" to "Stroke",
+        "M19" to "Head trauma",
+        "M20" to "Medical evacuation needed",
         "T01" to "Road blocked",
         "T02" to "Bridge out",
         "T03" to "Building collapsed",
@@ -60,18 +66,24 @@ internal object MecpCodes {
         "T15" to "Chemical spill / HAZMAT",
         "T16" to "Vehicle accident",
         "T17" to "Vehicle fire",
+        "T18" to "Railroad track damage / derailment",
+        "T19" to "Dam damaged / collapsed",
+        "T20" to "Power line / tower down",
         "W01" to "Storm approaching",
         "W02" to "Visibility zero",
         "W03" to "Extreme cold",
         "W04" to "Extreme heat",
         "W05" to "Air quality danger",
         "W06" to "Tsunami / tidal surge warning",
+        "W07" to "Tornado",
+        "W08" to "Tropical cyclone / hurricane",
         "S01" to "Need water",
         "S02" to "Need food",
         "S03" to "Need medication",
         "S04" to "Need battery / power",
         "S05" to "Need fuel",
         "S06" to "Need tools / equipment",
+        "S07" to "Need shelter / space for [N]pax",
         "P01" to "Stranded / stuck",
         "P02" to "Evacuating toward",
         "P03" to "Sheltering in place",
@@ -98,6 +110,7 @@ internal object MecpCodes {
         "D02" to "This is a test",
         "D03" to "End of drill",
         "D04" to "Ignore previous — sent in error",
+        "D05" to "End of test",
         "L01" to "Beer / drinks",
         "L02" to "Coffee",
         "L03" to "Food ready",

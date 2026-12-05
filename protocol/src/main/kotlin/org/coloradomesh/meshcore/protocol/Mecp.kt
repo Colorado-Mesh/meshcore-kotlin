@@ -8,10 +8,12 @@ import java.util.Locale
  * `MECP/<severity>/<codes> [free text]`, for example `MECP/0/M01 M07 2pax P05 48.6520,20.1305`:
  * MAYDAY, injury, fracture, 2 people, at those coordinates.
  *
- * [parse] follows MECP 1.4.1 (github.com/mecp-org/MECP, `MECP_Comprehensive_Brief.md` §6.1): the
- * message pattern, then each free-text convention by its decoding pattern, searched between
- * boundaries, with the first match that passes the convention's validation used and a failed one
- * left in the free text. It passes the protocol's conformance cases (`freetext/tests.json`).
+ * [parse] follows MECP 1.5.0 (github.com/mecp-org/MECP, `SPEC.md` §6.1): the message pattern, then
+ * each free-text convention by its decoding pattern, searched between boundaries, in MECP's fixed
+ * order (app designator, coordinates, time, language, callsign, reference, head count, ETA). The
+ * first match that passes the convention's validation and does not overlap a token an earlier
+ * convention took is used; a failed one is left in the free text. It passes the protocol's
+ * conformance cases (`freetext/tests.json`).
  * [describe] turns a message into English with the project's code table ([MecpCodes]).
  */
 object Mecp {
@@ -29,7 +31,10 @@ object Mecp {
         val laterCodes: List<String> = emptyList(),
         /** Everything after the last code, or null. */
         val freeText: String?,
-        /** The `Npax` head count. */
+        /**
+         * The `Npax` head count. Never the fraction of a decimal (`1.5 pax`), nor the minutes of a
+         * clock time (`14:30 pax`, `@6:30pax`), nor digits coordinates or a time already took (MECP 1.5.0).
+         */
         val people: Int?,
         val latitude: Double?,
         val longitude: Double?,
@@ -38,9 +43,14 @@ object Mecp {
          * `45min`, `2h`, `1h30min`, `2d`, `ETA 45min`, or a bare whole number as the first word.
          * The first by position wins, and a bare number counts only when no value with a unit does.
          * A decimal is never read: not `1.5h` as 5 h (from its fraction), nor as 1 minute (MECP 1.4.1).
+         * Nor is a clock time: not `14:30` as 14 minutes, nor `14:30h` as 30 hours (MECP 1.5.0).
          */
         val etaMinutes: Int?,
-        /** An incident tag, from `#tag`, as written. */
+        /**
+         * An incident tag, from `#tag`, in MECP's form (1.5.0): lowercase, with each run of `_` and
+         * `-` as one `-`, so `#Base_Camp` is `base-camp`. One that starts or ends with a separator
+         * (`#_hut`) is not a tag.
+         */
         val reference: String?,
         /** The sender's language tag, from `@xx`, in lowercase with `-` (`zh-cn`). */
         val language: String?,
@@ -49,7 +59,7 @@ object Mecp {
          * time (MECP 1.4.0). The message carries no zone, so it is shown as sent, never converted.
          */
         val time: String?,
-        /** The sender's callsign, from `~CALL`, in capitals. */
+        /** The sender's callsign, from `~CALL`, in capitals. `~/OK1ABC`, with an empty part, is not one. */
         val callsign: String?,
         /** The message as it arrived, from `MECP/` on, without a final line ending. */
         val raw: String,
@@ -58,8 +68,14 @@ object Mecp {
          * when nothing is left. A convention that failed validation stays in.
          */
         val remainder: String? = null,
+        /**
+         * The app designator: with a private-use code (`U01` to `U99`) among the codes, the first
+         * word of the free text when it is lowercase letters, digits and `-`, starting with a letter,
+         * up to 32 characters (MECP 1.5.0). It names the app that gives the `U` codes their meaning.
+         */
+        val appDesignator: String? = null,
     ) {
-        /** `D01` (drill) or `D02` (test): practice, not a real emergency. `D03` and `D04` are not. */
+        /** `D01` (drill) or `D02` (test): practice, not a real emergency. `D03` to `D05` are not. */
         val isDrill: Boolean
             get() = "D01" in codes || "D02" in codes
 
@@ -118,8 +134,33 @@ object Mecp {
         val subtags = tag.split('-', '_')
         return PRIMARY_SUBTAG.matches(subtags[0]) && subtags.drop(1).all { LATER_SUBTAG.matches(it) }
     }
+
+    /**
+     * The callsign, `~([A-Za-z0-9]+(?:/[A-Za-z0-9]+)*)` in §6.1, matched as one run of letters,
+     * digits and `/` and then checked for empty parts ([isCallsign]), for the same reason as
+     * [LANGUAGE]: `/` is not a boundary, so the two take the same tokens.
+     */
     private val CALLSIGN = token("""~([A-Za-z0-9/]+)""")
+
+    private fun isCallsign(call: String): Boolean =
+        call.length <= MAX_CALLSIGN && !call.startsWith('/') && !call.endsWith('/') && "//" !in call
+
     private val REFERENCE = token("""#([A-Za-z0-9_-]+)""")
+    private val SEPARATOR_RUN = Regex("""[_-]+""")
+
+    /**
+     * §6.1 Reference Identity: lowercase (ASCII, whatever the device's locale), with each run of
+     * `_` and `-` as one `-`. The result must be in the encoding alphabet,
+     * `[a-z0-9]+(?:-[a-z0-9]+)*`, which after this leaves only a separator at either end to refuse.
+     */
+    private fun normalReference(tag: String): String? =
+        tag.lowercase(Locale.ROOT).replace(SEPARATOR_RUN, "-").takeIf { !it.startsWith('-') && !it.endsWith('-') }
+
+    /**
+     * The app designator, scoped to any `U` code: the first word of the free text only, which the
+     * `^` anchors (a find from a later index cannot match it, as Java does not move the anchor).
+     */
+    private val APP_DESIGNATOR = token("""^([a-z][a-z0-9-]{0,31})""")
 
     /**
      * The duration patterns with a unit, scoped to `R03`, each with its conversion to minutes. The
@@ -144,10 +185,29 @@ object Mecp {
      * MECP 1.4.1: a duration's number must not be the fraction of a decimal, so `1.5h` is not 5 h.
      * `.` and `,` are boundaries, so without this the pattern finds `5h` just after the mark.
      */
-    private fun isFractionPart(text: String, match: MatchResult): Boolean {
-        val start = match.groups[1]?.range?.first ?: return false
-        return start >= 2 && text[start - 1] in ".," && text[start - 2] in '0'..'9'
+    private fun isFractionPart(text: String, start: Int): Boolean =
+        start >= 2 && text[start - 1] in ".," && text[start - 2] in '0'..'9'
+
+    /**
+     * MECP 1.5.0: a number that starts at [start] and reads [digits] is the minutes of a clock time
+     * when a colon comes just before it, a valid hour just before that (not the end of a longer
+     * run of digits), and it is exactly two digits from `00` to `59`. The `@` is optional, so
+     * `14:30 pax`, `@6:30pax` and `14:30h` are times, not 30 people or 30 hours.
+     */
+    private fun isClockMinutes(text: String, start: Int, digits: String): Boolean {
+        if (start < 1 || text[start - 1] != ':' || !MINUTES.matches(digits)) return false
+        // The run of digits just before the colon: `[01]?[0-9]` or `2[0-3]`, and nothing longer.
+        var from = start - 1
+        while (from > 0 && text[from - 1] in '0'..'9') from--
+        val hour = text.substring(from, start - 1)
+        return when (hour.length) {
+            1 -> true
+            2 -> hour[0] in '0'..'1' || (hour[0] == '2' && hour[1] in '0'..'3')
+            else -> false
+        }
     }
+
+    private val MINUTES = Regex("""[0-5][0-9]""")
 
     /**
      * MECP 1.4.1: a bare number must not be the whole part of a decimal whose fraction failed to
@@ -156,6 +216,15 @@ object Mecp {
     private fun hasDecimalAfter(text: String, match: MatchResult): Boolean {
         val end = match.groups[1]?.range?.last?.plus(1) ?: return false
         return end + 1 < text.length && text[end] in ".," && text[end + 1] in '0'..'9'
+    }
+
+    /**
+     * MECP 1.5.0: a bare number must not be the hour of a clock time, a colon and two minute
+     * digits, so `R03 14:30` is not 14 minutes (nor is `14:300`). `45: on the way` is still 45.
+     */
+    private fun hasClockAfter(text: String, match: MatchResult): Boolean {
+        val end = match.groups[1]?.range?.last?.plus(1) ?: return false
+        return end + 2 < text.length && text[end] == ':' && text[end + 1] in '0'..'5' && text[end + 2] in '0'..'9'
     }
 
     /**
@@ -178,11 +247,12 @@ object Mecp {
         val search = freeText.orEmpty()
         val used = ArrayList<IntRange>()
 
+        // §6.1 rules 5 and 7: a used token is claimed, and a later match that overlaps it fails.
+        fun isFree(m: MatchResult) = used.none { it.first <= m.range.last && m.range.first <= it.last }
         fun take(pattern: Regex, accept: (MatchResult) -> Boolean = { true }): MatchResult? =
-            firstValid(pattern, search, accept)?.also { used.add(it.range) }
+            firstValid(pattern, search) { m -> isFree(m) && accept(m) }?.also { used.add(it.range) }
 
-        var people: Int? = null
-        take(PEOPLE) { m -> m.groupValues[1].toIntOrNull()?.also { people = it } != null }
+        val appDesignator = if (codes.any { it[0] == 'U' }) take(APP_DESIGNATOR)?.groupValues?.get(1) else null
 
         var position: Pair<Double, Double>? = null
         take(GPS) { m ->
@@ -194,23 +264,38 @@ object Mecp {
         }
 
         val time = take(TIME)?.let { m -> m.groupValues[1].padStart(2, '0') + m.groupValues[2] }
-        val language = take(LANGUAGE) { m -> isLanguageTag(m.groupValues[1]) }?.groupValues?.get(1)?.lowercase()?.replace('_', '-')
-        val callsign = take(CALLSIGN) { m -> m.groupValues[1].length <= MAX_CALLSIGN }?.groupValues?.get(1)?.uppercase()
-        val reference = take(REFERENCE)?.groupValues?.get(1)
+        val language = take(LANGUAGE) { m -> isLanguageTag(m.groupValues[1]) }?.groupValues?.get(1)?.lowercase(Locale.ROOT)?.replace('_', '-')
+        val callsign = take(CALLSIGN) { m -> isCallsign(m.groupValues[1]) }?.groupValues?.get(1)?.uppercase(Locale.ROOT)
+        val reference = take(REFERENCE) { m -> normalReference(m.groupValues[1]) != null }?.let { normalReference(it.groupValues[1]) }
+
+        var people: Int? = null
+        take(PEOPLE) { m ->
+            // The checks see the whole number: the zeros the pattern takes before group 1 too.
+            val digits = m.groups[1]!!.range
+            var start = digits.first
+            while (start > 0 && search[start - 1] == '0') start--
+            !isFractionPart(search, start) &&
+                !isClockMinutes(search, start, search.substring(start, digits.last + 1)) &&
+                m.groupValues[1].toIntOrNull()?.also { people = it } != null
+        }
 
         var eta: Int? = null
         if ("R03" in codes) {
             fun valid(minutes: Long?): Int? = minutes?.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt()
+            fun isClock(m: MatchResult) = isClockMinutes(search, m.groups[1]!!.range.first, m.groupValues[1])
             // The first valid match of each pattern; the earliest of those, the earlier pattern on a tie.
             val found = DURATIONS.mapNotNull { (pattern, minutes) ->
-                firstValid(pattern, search) { m -> valid(minutes(m)) != null && !isFractionPart(search, m) }?.let { it to minutes }
+                firstValid(pattern, search) { m ->
+                    isFree(m) && valid(minutes(m)) != null && !isFractionPart(search, m.groups[1]!!.range.first) && !isClock(m)
+                }?.let { it to minutes }
             }.minByOrNull { (match, _) -> match.range.first }
             if (found != null) {
                 eta = valid(found.second(found.first))
                 used.add(found.first.range)
             } else {
                 take(BARE_DURATION) { m ->
-                    m.groups[2] == null && !hasDecimalAfter(search, m) && valid(number(m, 1))?.also { eta = it } != null
+                    m.groups[2] == null && !hasDecimalAfter(search, m) && !hasClockAfter(search, m) && !isClock(m) &&
+                        valid(number(m, 1))?.also { eta = it } != null
                 }
             }
         }
@@ -231,6 +316,7 @@ object Mecp {
             callsign = callsign,
             raw = line,
             remainder = remainder(search, used, laterCodes),
+            appDesignator = appDesignator,
         )
     }
 
@@ -253,6 +339,8 @@ object Mecp {
 
     /** What each code means, in order, with `[N]` and `[time]` filled in when the message gives them. */
     fun codeMeanings(message: Message): List<String> = (message.codes + message.laterCodes).map { code ->
+        // §6.5: `U` codes are private use, meaningful only to the app the designator names.
+        if (code[0] == 'U') return@map "private-use code $code"
         val meaning = MecpCodes.CODES[code] ?: return@map "unknown code $code"
         var text = meaning
         message.people?.let { text = text.replace("[N]pax", "$it people") }
@@ -276,6 +364,7 @@ object Mecp {
         message.etaMinutes?.let { duration(it).let { eta -> if (eta !in filled) parts.add("ETA $eta") } }
         message.reference?.let { parts.add("incident #$it") }
         message.callsign?.let { parts.add("callsign $it") }
+        message.appDesignator?.let { parts.add("app $it") }
         // §6.1: the language hint is shown, an unknown one as written, after the text it describes.
         val language = message.language?.let { languageName(it) ?: it }
         when {

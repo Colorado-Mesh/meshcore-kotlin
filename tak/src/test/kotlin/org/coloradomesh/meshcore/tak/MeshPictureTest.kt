@@ -373,6 +373,31 @@ class MeshPictureTest {
     }
 
     @Test
+    fun aD04RetractsTheLaterSentOfMarkersHeardOutOfOrder() {
+        val picture = picture()
+        twoRidges(picture)
+        // Sent at +20, heard first; sent at +10, heard after it; the D04 is sent at +30.
+        val later = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/1/M01 48.6520,20.1305")!!, now + 25, now + 20)!!
+        val earlier = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/2/C08 48.6520,20.1305")!!, now + 26, now + 10)!!
+        assertEquals(later.uid, picture.forgetLatestMecp(ridgeA, inError, now + 40, now + 30)!!.uid)
+        assertTrue(picture.markers(now + 40).any { it.uid == earlier.uid })
+    }
+
+    @Test
+    fun forgetMecpLeavesAMarkerThatChangedSinceItWasChosen() {
+        val picture = picture()
+        twoRidges(picture)
+        picture.putMecp(ridgeA, "in a direct message", beacon, now, now)!!
+        val chosen = picture.latestMecpReached(ridgeA, now + 30, now + 30)!!
+        // A newer beacon replaces it, under the same uid, before the app removes the one it chose.
+        val newer = picture.putMecp(ridgeA, "in a direct message", beacon, now + 60, now + 60)!!
+        assertEquals(chosen.uid, newer.uid)
+        assertNull(picture.forgetMecp(chosen))
+        assertTrue(picture.markers(now + 60).any { it.uid == newer.uid })
+        assertEquals(newer, picture.forgetMecp(newer))
+    }
+
+    @Test
     fun aRepeatedD04RetractsOnlyOnce() {
         val picture = picture()
         twoRidges(picture)

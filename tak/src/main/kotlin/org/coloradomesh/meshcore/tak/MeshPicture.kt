@@ -98,11 +98,11 @@ class MeshPicture(private val appName: String) {
     private val beaconCancels = LinkedHashMap<String, List<Cancel>>()
 
     /**
-     * B01 and B03 messages already acted on, by sender identity, sender's time and text: a copy
-     * heard again is the same message, whatever the clocks, and is not acted on twice. Without
-     * this, a replayed cancel could end a beacon sent after it, or a replayed beacon come back
-     * after its cancel, once a clock set wrong had been put right. Oldest first, up to
-     * [MAX_SEEN]. Locked on [mecpMarks].
+     * B01, B03 and D04 messages already acted on, by sender identity, sender's time and text: a
+     * copy heard again is the same message, whatever the clocks, and is not acted on twice.
+     * Without this, a replayed cancel could end a beacon sent after it, or a replayed beacon come
+     * back after its cancel, once a clock set wrong had been put right; and a repeated D04 would
+     * retract a second message. Oldest first, up to [MAX_SEEN]. Locked on [mecpMarks].
      */
     private val seenBeaconMessages = LinkedHashSet<String>()
 
@@ -379,14 +379,53 @@ class MeshPicture(private val appName: String) {
     }
 
     /**
-     * "Ignore previous, sent in error" (D04) from [sender], whose identity is known: drop the
-     * latest marker among those they answer for ([mecpSenderIds]).
+     * "Ignore previous, sent in error" (D04) from [sender], whose identity is known, sent at
+     * [sentAt] by their clock and heard at [nowSeconds]: drops the marker of the message it
+     * retracts ([latestMecpReached]) and returns it. Returns null, changing nothing, when no
+     * marker of theirs is reached, or when this D04 is a copy of one already heard
+     * ([isFirstHearing]), so a repeat doesn't take a second message off the map.
+     *
+     * An app that keeps MAYDAY alerts with no marker (no position) picks between those and
+     * [latestMecpReached] itself, calling [isFirstHearing] and then [forgetMecp].
      */
-    fun forgetLatestMecp(sender: MecpSender): MecpPlace? = synchronized(mecpMarks) {
+    fun forgetLatestMecp(sender: MecpSender, message: Mecp.Message, nowSeconds: Long, sentAt: Long): MecpPlace? =
+        synchronized(mecpMarks) {
+            if (!isFirstHearing(sender, message, sentAt)) return null
+            latestMecpReached(sender, sentAt, nowSeconds)?.let { forgetMecp(it.uid) }
+        }
+
+    /**
+     * The marker a D04 from [sender], sent at [sentAt], retracts: of the markers of those they
+     * answer for ([mecpSenderIds]) that the D04 reaches ([mecpCancelReaches]: sent at or before
+     * it, as far as the times can be compared), the one sent last by the sender's clock, the
+     * later heard on a tie. A message sent after the D04 is never the one it retracts, so a D04
+     * heard late doesn't clear a newer emergency; when the times can't be compared, the marker
+     * stays. Changes nothing.
+     */
+    fun latestMecpReached(sender: MecpSender, sentAt: Long, nowSeconds: Long): MecpPlace? = synchronized(mecpMarks) {
         val ids = mecpSenderIds(sender)
-        val latest = mecpMarks.values.lastOrNull { it.senderId in ids } ?: return null
-        mecpMarks.remove(latest.uid)
-        place(latest)
+        val ahead = isAhead(sentAt, nowSeconds)
+        // maxBy keeps the first of equals, so search from the last heard.
+        mecpMarks.values.reversed()
+            .filter { it.senderId in ids && cancelReaches(sentAt, ahead, it.sentAt, it.ahead) }
+            .maxByOrNull { it.sentAt }
+            ?.let(::place)
+    }
+
+    /** Takes the marker [uid] off the map; returns it, or null when there is none. */
+    fun forgetMecp(uid: String): MecpPlace? = synchronized(mecpMarks) { mecpMarks.remove(uid)?.let(::place) }
+
+    /**
+     * True the first time [message] from [sender], sent at [sentAt], is heard, and false for a
+     * copy of it heard again (the last [MAX_SEEN] messages acted on are remembered). Marks it
+     * heard. For messages an app acts on once, such as D04; B01 and B03 are already checked by
+     * [putMecp] and [endBeacon].
+     */
+    fun isFirstHearing(sender: MecpSender, message: Mecp.Message, sentAt: Long): Boolean = synchronized(mecpMarks) {
+        val key = seenKey(mecpSenderId(sender), sentAt, message)
+        if (key in seenBeaconMessages) return false
+        markSeen(key)
+        true
     }
 
     /**

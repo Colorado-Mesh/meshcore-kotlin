@@ -345,8 +345,80 @@ class MeshPictureTest {
         twoRidges(picture)
         val one = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/0/M01 48.6520,20.1305")!!, now, now)!!
         picture.putMecp(ridgeB, "in a direct message", Mecp.parse("MECP/1/M01 48.6520,20.1305")!!, now, now)
-        assertEquals(one.uid, picture.forgetLatestMecp(ridgeA)!!.uid)
-        assertNull(picture.forgetLatestMecp(ridgeA))
+        assertEquals(one.uid, picture.forgetLatestMecp(ridgeA, inError, now + 60, now + 60)!!.uid)
+        assertNull(picture.forgetLatestMecp(ridgeA, inError, now + 120, now + 120))
+    }
+
+    private val inError = Mecp.parse("MECP/0/D04")!!
+
+    @Test
+    fun aLateD04DoesNotTakeDownANewerMayday() {
+        val picture = picture()
+        twoRidges(picture)
+        val mayday = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/0/M01 48.6520,20.1305")!!, now + 60, now + 60)!!
+        // Sent before the MAYDAY, heard after it: it retracts something older, not the MAYDAY.
+        assertNull(picture.forgetLatestMecp(ridgeA, inError, now + 120, now))
+        assertTrue(picture.markers(now + 120).any { it.uid == mayday.uid })
+    }
+
+    @Test
+    fun aD04RetractsTheLatestMessageSentBeforeItNotTheLastHeard() {
+        val picture = picture()
+        twoRidges(picture)
+        val first = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/2/C08 48.6520,20.1305")!!, now, now)!!
+        // A MAYDAY sent later, then a D04 sent between the two and delayed.
+        val mayday = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/0/M01 48.6520,20.1305")!!, now + 60, now + 60)!!
+        assertEquals(first.uid, picture.forgetLatestMecp(ridgeA, inError, now + 120, now + 30)!!.uid)
+        assertEquals(listOf(mayday.uid), picture.markers(now + 120).filter { it.uid.startsWith("MECP-") }.map { it.uid })
+    }
+
+    @Test
+    fun aD04RetractsTheLaterSentOfMarkersHeardOutOfOrder() {
+        val picture = picture()
+        twoRidges(picture)
+        // Sent at +20, heard first; sent at +10, heard after it; the D04 is sent at +30.
+        val later = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/1/M01 48.6520,20.1305")!!, now + 25, now + 20)!!
+        val earlier = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/2/C08 48.6520,20.1305")!!, now + 26, now + 10)!!
+        assertEquals(later.uid, picture.forgetLatestMecp(ridgeA, inError, now + 40, now + 30)!!.uid)
+        assertTrue(picture.markers(now + 40).any { it.uid == earlier.uid })
+    }
+
+    @Test
+    fun forgetMecpLeavesAMarkerThatChangedSinceItWasChosen() {
+        val picture = picture()
+        twoRidges(picture)
+        picture.putMecp(ridgeA, "in a direct message", beacon, now, now)!!
+        val chosen = picture.latestMecpReached(ridgeA, now + 30, now + 30)!!
+        // A newer beacon replaces it, under the same uid, before the app removes the one it chose.
+        val newer = picture.putMecp(ridgeA, "in a direct message", beacon, now + 60, now + 60)!!
+        assertEquals(chosen.uid, newer.uid)
+        assertNull(picture.forgetMecp(chosen))
+        assertTrue(picture.markers(now + 60).any { it.uid == newer.uid })
+        assertEquals(newer, picture.forgetMecp(newer))
+    }
+
+    @Test
+    fun aRepeatedD04RetractsOnlyOnce() {
+        val picture = picture()
+        twoRidges(picture)
+        val first = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/2/C08 48.6520,20.1305")!!, now, now)!!
+        val second = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/1/M01 48.6520,20.1305")!!, now + 10, now + 10)!!
+        assertEquals(second.uid, picture.forgetLatestMecp(ridgeA, inError, now + 60, now + 60)!!.uid)
+        // The same D04 heard again changes nothing; a second D04, sent later, retracts the first message.
+        assertNull(picture.forgetLatestMecp(ridgeA, inError, now + 70, now + 60))
+        assertEquals(first.uid, picture.forgetLatestMecp(ridgeA, inError, now + 90, now + 90)!!.uid)
+    }
+
+    @Test
+    fun aD04ThatCannotBeOrderedAgainstAMaydayLeavesItUp() {
+        val picture = picture()
+        twoRidges(picture)
+        // The MAYDAY's time was an hour ahead of this clock when heard; the D04's is right, and
+        // more than ten minutes later than the MAYDAY's: a clock put right, or a fast clock and a delay.
+        val mayday = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/0/M01 48.6520,20.1305")!!, now, now + 3_600)!!
+        assertNull(picture.latestMecpReached(ridgeA, now + 4_300, now + 4_300))
+        assertNull(picture.forgetLatestMecp(ridgeA, inError, now + 4_300, now + 4_300))
+        assertTrue(picture.markers(now + 4_300).any { it.uid == mayday.uid })
     }
 
     @Test
@@ -367,7 +439,7 @@ class MeshPictureTest {
         // A second Ridge arrives, whatever the order: neither can cancel it now.
         picture.putContact(contact('b', name = "Ridge"))
         assertTrue(picture.endBeacon(ridgeA, "in a direct message", iAmOk, now + 60, now + 60).isEmpty())
-        assertNull(picture.forgetLatestMecp(ridgeA))
+        assertNull(picture.forgetLatestMecp(ridgeA, inError, now + 60, now + 60))
         assertEquals(posted.uid, picture.noteOnMecp(ridgeOnChannel, "not acted on", beaconFirst = true)!!.uid)
     }
 

@@ -471,11 +471,12 @@ object Mecp {
      */
     private fun remainder(text: String, used: List<IntRange>, laterCodes: List<String>): String? {
         if (text.isEmpty()) return null
+        val later = laterCodes.toHashSet()
         val marked = StringBuilder()
         text.forEachIndexed { i, c -> marked.append(if (used.any { i in it }) TAKEN else c) }
         return marked.split(SPACE_RUN)
             .map { word -> word.replace(TAKEN_WITH_MARKS, "") }
-            .filter { word -> word.isNotEmpty() && word !in laterCodes }
+            .filter { word -> word.isNotEmpty() && word !in later }
             .joinToString(" ")
             .ifEmpty { null }
     }

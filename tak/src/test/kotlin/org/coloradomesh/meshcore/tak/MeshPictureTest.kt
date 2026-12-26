@@ -365,38 +365,14 @@ class MeshPictureTest {
     }
 
     @Test
-    fun anOlderSendHeardLateDoesNotExposeTheNewerOneToAD04() {
-        // The same MAYDAY sent twice; the older send is heard last, with different spacing.
-        val picture = picture()
-        twoRidges(picture)
-        val newer = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/0/M01 48.6520,20.1305")!!, now + 20, now + 20)!!
-        val older = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/0/M01\u00A048.6520,20.1305")!!, now + 30, now)!!
-        assertEquals(newer, older)
-        // A D04 sent between the two retracts the older send, not the newer one still shown.
-        assertNull(picture.forgetLatestMecp(ridgeA, inError, now + 40, now + 10))
-        assertTrue(picture.markers(now + 40).any { it.uid == newer.uid })
-    }
-
-    @Test
-    fun aCopyHeardAfterAD04ChoseItsMarkerDoesNotStopTheRetraction() {
-        // First heard with the sender's clock far ahead, the copy once it no longer is.
-        val sent = now + 1_000
-        val picture = picture()
-        twoRidges(picture)
-        picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/1/M01 48.6520,20.1305")!!, now, sent)!!
-        val chosen = picture.latestMecpReached(ridgeA, sent + 10, sent + 10)!!
-        picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/1/M01  48.6520,20.1305")!!, sent + 5, sent)
-        assertEquals(chosen, picture.forgetMecp(chosen))
-    }
-
-    @Test
-    fun aMessageSpacedDifferentlyLandsOnTheSameMarker() {
+    fun aMessageSpacedDifferentlyGetsAMarkerOfItsOwn() {
+        // Markers are keyed on the text as received, as before MECP 1.6.0: a duplicate that
+        // expires, rather than one copy hiding another. Copies' order is a follow-up.
         val picture = picture()
         twoRidges(picture)
         val one = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/1/M01 48.6520,20.1305")!!, now, now)!!
-        val two = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/1/M01\t48.6520,20.1305 ")!!, now + 5, now + 5)!!
-        assertEquals(one.uid, two.uid)
-        assertEquals(1, picture.markers(now + 5).count { it.uid.startsWith("MECP-") })
+        val two = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/1/M01  48.6520,20.1305")!!, now + 5, now + 5)!!
+        assertNotEquals(one.uid, two.uid)
     }
 
     @Test

@@ -352,6 +352,37 @@ class MeshPictureTest {
     private val inError = Mecp.parse("MECP/0/D04")!!
 
     @Test
+    fun aD04SpacedDifferentlyIsStillACopy() {
+        // MECP 1.6.0 reads both spellings; a copy with the same sender and time must not take a
+        // second marker off the map.
+        val picture = picture()
+        twoRidges(picture)
+        val first = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/2/C08 48.6520,20.1305")!!, now, now)!!
+        val mayday = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/0/M01 48.6520,20.1305")!!, now + 10, now + 10)!!
+        assertEquals(mayday.uid, picture.forgetLatestMecp(ridgeA, Mecp.parse("MECP/0/D04 oops")!!, now + 60, now + 60)!!.uid)
+        assertNull(picture.forgetLatestMecp(ridgeA, Mecp.parse("MECP/0/D04  oops\u00A0")!!, now + 61, now + 60))
+        assertTrue(picture.markers(now + 61).any { it.uid == first.uid })
+    }
+
+    @Test
+    fun aMessageSpacedDifferentlyLandsOnTheSameMarker() {
+        val picture = picture()
+        twoRidges(picture)
+        val one = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/1/M01 48.6520,20.1305")!!, now, now)!!
+        val two = picture.putMecp(ridgeA, "in a direct message", Mecp.parse("MECP/1/M01\t48.6520,20.1305 ")!!, now + 5, now + 5)!!
+        assertEquals(one.uid, two.uid)
+        assertEquals(1, picture.markers(now + 5).count { it.uid.startsWith("MECP-") })
+    }
+
+    @Test
+    fun aBeaconCopySpacedDifferentlyIsLate() {
+        val picture = picture()
+        twoRidges(picture)
+        picture.putMecp(ridgeA, "in a direct message", beacon, now, now)
+        assertTrue(picture.isLateBeacon(ridgeA, Mecp.parse("MECP/0/B01  48.6520,20.1305")!!, now, now + 5))
+    }
+
+    @Test
     fun aLateD04DoesNotTakeDownANewerMayday() {
         val picture = picture()
         twoRidges(picture)

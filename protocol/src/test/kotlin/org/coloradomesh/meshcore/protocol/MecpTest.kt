@@ -106,6 +106,10 @@ class MecpTest {
         assertEquals(listOf("M01"), Mecp.parse("MECP/1/M01 ")!!.codes)
         assertEquals(45, Mecp.parse("MECP/2/R03  45")!!.etaMinutes)
         assertEquals("MECP/1/M01  hurt ", Mecp.parse("MECP/1/M01  hurt \n")!!.raw)
+        // One line for every spelling read as the same message; free text is kept as written.
+        assertEquals("MECP/1/M01 hurt", Mecp.parse("MECP/1/M01  hurt \n")!!.line)
+        assertEquals("MECP/0/M01 B01 need  help", Mecp.parse("MECP/0/M01\u00A0B01\tneed  help\u3000")!!.line)
+        assertEquals("MECP/3/L01", Mecp.parse("MECP/3/L01 ")!!.line)
     }
 
     @Test

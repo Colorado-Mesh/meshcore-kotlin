@@ -75,6 +75,15 @@ object Mecp {
          */
         val appDesignator: String? = null,
     ) {
+        /**
+         * The message with each separator MECP 1.6.0 reads as one written as a single space, and
+         * nothing after the free text: `MECP/0/B01  help ` is `MECP/0/B01 help`. Every spelling the
+         * decoder reads as the same severity, codes and free text has the same [line], so it is
+         * the text to recognise a copy by; [raw] is the text to show. Free text is kept as written.
+         */
+        val line: String
+            get() = "MECP/$severity/${codes.joinToString(" ")}" + (freeText?.let { " $it" } ?: "")
+
         /** `D01` (drill) or `D02` (test): practice, not a real emergency. `D03` to `D05` are not. */
         val isDrill: Boolean
             get() = "D01" in codes || "D02" in codes
@@ -252,7 +261,9 @@ object Mecp {
         }
         if (line.any { it in LINE_BREAKS }) return null
         // MECP 1.6.0: trailing §6.6 whitespace is dropped, so a keyboard's trailing space still decodes.
-        val match = MESSAGE.matchEntire(line.replace(TRAILING_SPACES, "")) ?: return null
+        var end = line.length
+        while (end > 0 && line[end - 1] in SPACE_CHARS) end--
+        val match = MESSAGE.matchEntire(line.substring(0, end)) ?: return null
         val severity = match.groupValues[1].toInt()
         val codes = match.groupValues[2].split(SPACE_RUN)
         val freeText = match.groups[3]?.value
@@ -459,8 +470,11 @@ object Mecp {
 
     private fun sum(a: Long?, b: Long?): Long? = if (a == null || b == null) null else runCatching { Math.addExact(a, b) }.getOrNull()
 
-    /** §6.1 decoder preprocessing (MECP 1.6.0): trailing §6.6 whitespace, removed before matching. */
-    private val TRAILING_SPACES = Regex("[$SPACES]+$")
+    /** [SPACES] as characters, for trimming the end of a message in one backward pass. */
+    private val SPACE_CHARS: Set<Char> = buildSet {
+        addAll(listOf('\t', ' ', '\u00A0', '\u1680', '\u202F', '\u205F', '\u3000'))
+        addAll('\u2000'..'\u200A')
+    }
 
     /** §6.1: characters a message must not contain, once one final line ending is dropped. */
     private val LINE_BREAKS = setOf('\r', '\n', '\u000C', '\u0085', '\u2028', '\u2029')

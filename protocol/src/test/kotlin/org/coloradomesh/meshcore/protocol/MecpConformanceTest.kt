@@ -12,7 +12,8 @@ import org.junit.Test
  * convention left out means nothing is taken for it (the file's explicit nulls are dropped here),
  * and a null expectation means the text is not an MECP message. A position is
  * `listOf(latitude, longitude)`. The cases' encoder fields (`message.freetext`, `canonical`) are
- * not used: this library only decodes.
+ * not used: this library only decodes. Titles are MECP's, word for word; some describe the
+ * `canonical` field (the GPS rounding cases), and their decoded values are as sent, unrounded.
  */
 class MecpConformanceTest {
     private class Case(val title: String, val input: String, val expected: Map<String, Any>?, val codes: List<String>?)

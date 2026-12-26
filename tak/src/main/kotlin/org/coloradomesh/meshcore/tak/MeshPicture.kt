@@ -98,7 +98,8 @@ class MeshPicture(private val appName: String) {
     private val beaconCancels = LinkedHashMap<String, List<Cancel>>()
 
     /**
-     * B01 and B03 messages already acted on, by sender identity, sender's time and text: a copy
+     * B01 and B03 messages already acted on, by sender identity, sender's time and text
+     * ([Mecp.Message.line], so a copy spaced differently is the same message): a copy
      * heard again is the same message, whatever the clocks, and is not acted on twice. Without
      * this, a replayed cancel could end a beacon sent after it, or a replayed beacon come back
      * after its cancel, once a clock set wrong had been put right. Oldest first, up to
@@ -113,7 +114,7 @@ class MeshPicture(private val appName: String) {
      */
     private val seenRetractions = LinkedHashSet<String>()
 
-    private fun seenKey(id: String, sentAt: Long, message: Mecp.Message) = "$id|$sentAt|${message.raw}"
+    private fun seenKey(id: String, sentAt: Long, message: Mecp.Message) = "$id|$sentAt|${message.line}"
 
     private fun markSeen(key: String, seen: LinkedHashSet<String> = seenBeaconMessages) {
         seen.remove(key)
@@ -320,20 +321,30 @@ class MeshPicture(private val appName: String) {
      *
      * An active beacon (B01) has one marker per sender, which moves as the beacon repeats. Any
      * other message, a beacon acknowledgement (B02) included, since that comes from whoever
-     * answers the beacon, gets its own marker; a copy heard again lands on the same one.
+     * answers the beacon, gets its own marker; a copy heard again lands on the same one, and only
+     * a later send of it (as far as the times can be compared) replaces it.
      * [sentAt] is when the sender sent it, by their clock, in seconds.
      */
     fun putMecp(sender: MecpSender, where: String, message: Mecp.Message, nowSeconds: Long, sentAt: Long): MecpPlace? = synchronized(mecpMarks) {
         if (isLateBeacon(sender, message, sentAt, nowSeconds)) return null
         val id = mecpSenderId(sender)
-        val uid = if (BEACON_ON in message.codes) beaconUid(id) else "MECP-${digest("$id|${message.raw}")}"
+        val uid = if (BEACON_ON in message.codes) beaconUid(id) else "MECP-${digest("$id|${message.line}")}"
         val lat = message.latitude ?: return null
         val lon = message.longitude ?: return null
-        mecpMarks.remove(uid)
+        val ahead = isAhead(sentAt, nowSeconds)
         // Expired markers go first, so the limit below never drops a live message to keep a stale one.
         dropExpiredMecp(nowSeconds)
+        if (BEACON_ON !in message.codes) {
+            // One marker per report ([Mecp.Message.line]): a copy, or an older send of the same
+            // report heard late, leaves the marker as it is. Replacing it would give it the older
+            // send time, which a D04 sent between the two would then reach, taking down the newer
+            // send; and it would change a marker an app has chosen to retract ([forgetMecp]).
+            val shown = mecpMarks[uid]
+            if (shown != null && sentBefore(sentAt, ahead, shown.sentAt, shown.ahead, orSame = true)) return place(shown)
+        }
+        mecpMarks.remove(uid)
         val mark = MecpMark(
-            uid = uid, sender = sender.name, senderId = id, sentAt = sentAt, ahead = isAhead(sentAt, nowSeconds),
+            uid = uid, sender = sender.name, senderId = id, sentAt = sentAt, ahead = ahead,
             where = where, message = message, latitude = lat, longitude = lon, heardAt = nowSeconds,
         )
         mecpMarks[uid] = mark

@@ -54,7 +54,7 @@ class MecpTest {
     @Test
     fun aBeaconWithTimeCallsignAndReference() {
         assertEquals(
-            "🆘 MAYDAY: Automated distress beacon active — sender may be unresponsive · Injury · At GPS coordinates · " +
+            "🆘 MAYDAY: Automated distress beacon active, sender may be unresponsive · Injury · At GPS coordinates · " +
                 "48.6500, 20.1300 · 14:30 sender's time · incident #a1 · callsign W0RMT · in English",
             describe("MECP/0/B01 M01 P05 48.65,20.13 @1430 #A1 ~W0RMT @en"),
         )
@@ -88,8 +88,36 @@ class MecpTest {
         assertNull(Mecp.parse("MECP/"))
         assertNull(Mecp.parse("hello MECP/0/M01"))
         assertNull(Mecp.parse("MECP/1/m01 x"))
-        assertNull(Mecp.parse("MECP/1/M01 "))
-        assertNull(Mecp.parse("MECP/1/M01  hurt"))
+        assertNull(Mecp.parse("MECP/0/B01\uFEFFhelp"))
+        assertNull(Mecp.parse("MECP/1/M01\u000Bhurt"))
+    }
+
+    @Test
+    fun spacingAroundTheCodesIsReadLeniently() {
+        // MECP 1.6.0 (ADR 0008): a run of §6.6 whitespace is one separator, and trailing
+        // whitespace is dropped, so a MAYDAY typed with a double or trailing space still counts.
+        val doubled = Mecp.parse("MECP/0/B01  help")!!
+        assertEquals(listOf("B01"), doubled.codes)
+        assertEquals("help", doubled.freeText)
+        assertEquals(listOf("B01"), Mecp.parse("MECP/0/B01 help ")!!.codes)
+        assertEquals(listOf("B01"), Mecp.parse("MECP/0/B01\u00A0help")!!.codes)
+        assertEquals(listOf("B01"), Mecp.parse("MECP/0/B01\thelp")!!.codes)
+        assertEquals(listOf("M01", "B01"), Mecp.parse("MECP/0/M01 B01  need help")!!.codes)
+        assertEquals(listOf("M01"), Mecp.parse("MECP/1/M01 ")!!.codes)
+        assertEquals(45, Mecp.parse("MECP/2/R03  45")!!.etaMinutes)
+        assertEquals("MECP/1/M01  hurt ", Mecp.parse("MECP/1/M01  hurt \n")!!.raw)
+    }
+
+    @Test
+    fun aCheckSeesAClaimedCharacterAsASpace() {
+        // MECP 1.6.0: the timestamp's `0` does not make `0,4` a decimal, so this is 4 people.
+        val m = Mecp.parse("MECP/1/S01 @1430,4pax")!!
+        assertEquals("1430", m.time)
+        assertEquals(4, m.people)
+        assertEquals(4, Mecp.parse("MECP/1/S01 @1430,4pax 5pax")!!.people)
+        assertEquals(4, Mecp.parse("MECP/0/M01 47.3769,8.5417,4pax")!!.people)
+        assertEquals(45, Mecp.parse("MECP/2/R03 @6:12:45min")!!.etaMinutes)
+        assertNull(Mecp.parse("MECP/1/S01 1.5 pax")!!.people)
     }
 
     @Test
@@ -283,7 +311,9 @@ class MecpTest {
 
     @Test
     fun theTableHasEveryCode() {
-        assertEquals(120, MecpCodes.CODES.size)
+        assertEquals(126, MecpCodes.CODES.size)
+        assertEquals("Send police", MecpCodes.CODES["C09"])
+        assertEquals("Ambulance coming", MecpCodes.CODES["R10"])
         assertEquals(12, MecpCodes.CATEGORIES.size)
         assertTrue(MecpCodes.CODES.keys.all { it[0] in MecpCodes.CATEGORIES })
     }

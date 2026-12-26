@@ -8,7 +8,7 @@ import java.util.Locale
  * `MECP/<severity>/<codes> [free text]`, for example `MECP/0/M01 M07 2pax P05 48.6520,20.1305`:
  * MAYDAY, injury, fracture, 2 people, at those coordinates.
  *
- * [parse] follows MECP 1.5.0 (github.com/mecp-org/MECP, `SPEC.md` §6.1): the message pattern, then
+ * [parse] follows MECP 1.6.0 (github.com/mecp-org/MECP, `SPEC.md` §6.1): the message pattern, then
  * each free-text convention by its decoding pattern, searched between boundaries, in MECP's fixed
  * order (app designator, coordinates, time, language, callsign, reference, head count, ETA). The
  * first match that passes the convention's validation and does not overlap a token an earlier
@@ -86,10 +86,21 @@ object Mecp {
     /** A received chat text that is MECP: who sent it, when the text names them, and the message. */
     data class Received(val sender: String?, val message: Message)
 
-    /** §6.1: one line, a severity, one or more codes, and optional free text with no space at either end. */
+    /**
+     * §6.6 whitespace, which MECP 1.6.0's decoders take as a separator (ADR 0008): tab, space,
+     * U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F and U+3000. Not U+FEFF, and not U+000B.
+     */
+    private const val SPACES = """\t \u00A0\u1680\u2000-\u200A\u202F\u205F\u3000"""
+    private val SPACE_RUN = Regex("[$SPACES]+")
+
+    /**
+     * §6.1's decode pattern: one line, a severity, one or more codes, and optional free text. Any
+     * run of §6.6 whitespace separates two codes or the codes from the free text, so
+     * `MECP/0/B01  help` is a MAYDAY (MECP 1.6.0). The free text neither starts nor ends with it.
+     */
     private val MESSAGE = Regex(
-        """MECP/([0-3])/([A-Z][0-9]{2}(?: [A-Z][0-9]{2})*)""" +
-            """(?: ([^ \t\n\f\r\u0085\u2028\u2029](?:[^\n\f\r\u0085\u2028\u2029]*[^ \t\n\f\r\u0085\u2028\u2029])?))?""",
+        """MECP/([0-3])/([A-Z][0-9]{2}(?:[$SPACES]+[A-Z][0-9]{2})*)""" +
+            """(?:[$SPACES]+([^$SPACES\n\f\r\u0085\u2028\u2029](?:[^\n\f\r\u0085\u2028\u2029]*[^$SPACES\n\f\r\u0085\u2028\u2029])?))?""",
     )
     private val CODE = Regex("""[A-Z][0-9]{2}""")
 
@@ -185,7 +196,7 @@ object Mecp {
      * MECP 1.4.1: a duration's number must not be the fraction of a decimal, so `1.5h` is not 5 h.
      * `.` and `,` are boundaries, so without this the pattern finds `5h` just after the mark.
      */
-    private fun isFractionPart(text: String, start: Int): Boolean =
+    private fun isFractionPart(text: CharSequence, start: Int): Boolean =
         start >= 2 && text[start - 1] in ".," && text[start - 2] in '0'..'9'
 
     /**
@@ -194,12 +205,12 @@ object Mecp {
      * run of digits), and it is exactly two digits from `00` to `59`. The `@` is optional, so
      * `14:30 pax`, `@6:30pax` and `14:30h` are times, not 30 people or 30 hours.
      */
-    private fun isClockMinutes(text: String, start: Int, digits: String): Boolean {
+    private fun isClockMinutes(text: CharSequence, start: Int, digits: String): Boolean {
         if (start < 1 || text[start - 1] != ':' || !MINUTES.matches(digits)) return false
         // The run of digits just before the colon: `[01]?[0-9]` or `2[0-3]`, and nothing longer.
         var from = start - 1
         while (from > 0 && text[from - 1] in '0'..'9') from--
-        val hour = text.substring(from, start - 1)
+        val hour = text.subSequence(from, start - 1)
         return when (hour.length) {
             1 -> true
             2 -> hour[0] in '0'..'1' || (hour[0] == '2' && hour[1] in '0'..'3')
@@ -213,7 +224,7 @@ object Mecp {
      * MECP 1.4.1: a bare number must not be the whole part of a decimal whose fraction failed to
      * match, so the `1` of `1.5h` is not 1 minute. `45.` at the end is still 45.
      */
-    private fun hasDecimalAfter(text: String, match: MatchResult): Boolean {
+    private fun hasDecimalAfter(text: CharSequence, match: MatchResult): Boolean {
         val end = match.groups[1]?.range?.last?.plus(1) ?: return false
         return end + 1 < text.length && text[end] in ".," && text[end + 1] in '0'..'9'
     }
@@ -222,7 +233,7 @@ object Mecp {
      * MECP 1.5.0: a bare number must not be the hour of a clock time, a colon and two minute
      * digits, so `R03 14:30` is not 14 minutes (nor is `14:300`). `45: on the way` is still 45.
      */
-    private fun hasClockAfter(text: String, match: MatchResult): Boolean {
+    private fun hasClockAfter(text: CharSequence, match: MatchResult): Boolean {
         val end = match.groups[1]?.range?.last?.plus(1) ?: return false
         return end + 2 < text.length && text[end] == ':' && text[end + 1] in '0'..'5' && text[end + 2] in '0'..'9'
     }
@@ -240,17 +251,25 @@ object Mecp {
             else -> text
         }
         if (line.any { it in LINE_BREAKS }) return null
-        val match = MESSAGE.matchEntire(line) ?: return null
+        // MECP 1.6.0: trailing §6.6 whitespace is dropped, so a keyboard's trailing space still decodes.
+        val match = MESSAGE.matchEntire(line.replace(TRAILING_SPACES, "")) ?: return null
         val severity = match.groupValues[1].toInt()
-        val codes = match.groupValues[2].split(' ')
+        val codes = match.groupValues[2].split(SPACE_RUN)
         val freeText = match.groups[3]?.value
         val search = freeText.orEmpty()
         val used = ArrayList<IntRange>()
 
         // §6.1 rules 5 and 7: a used token is claimed, and a later match that overlaps it fails.
+        // Rule 6 (MECP 1.6.0): a check that looks around a match sees a claimed character as a
+        // space, so in `@1430,4pax` the timestamp's `0` does not make `0,4` a decimal.
+        val unclaimed = StringBuilder(search)
+        fun claim(range: IntRange) {
+            used.add(range)
+            for (i in range) unclaimed.setCharAt(i, ' ')
+        }
         fun isFree(m: MatchResult) = used.none { it.first <= m.range.last && m.range.first <= it.last }
         fun take(pattern: Regex, accept: (MatchResult) -> Boolean = { true }): MatchResult? =
-            firstValid(pattern, search) { m -> isFree(m) && accept(m) }?.also { used.add(it.range) }
+            firstValid(pattern, search) { m -> isFree(m) && accept(m) }?.also { claim(it.range) }
 
         val appDesignator = if (codes.any { it[0] == 'U' }) take(APP_DESIGNATOR)?.groupValues?.get(1) else null
 
@@ -273,34 +292,34 @@ object Mecp {
             // The checks see the whole number: the zeros the pattern takes before group 1 too.
             val digits = m.groups[1]!!.range
             var start = digits.first
-            while (start > 0 && search[start - 1] == '0') start--
-            !isFractionPart(search, start) &&
-                !isClockMinutes(search, start, search.substring(start, digits.last + 1)) &&
+            while (start > 0 && unclaimed[start - 1] == '0') start--
+            !isFractionPart(unclaimed, start) &&
+                !isClockMinutes(unclaimed, start, search.substring(start, digits.last + 1)) &&
                 m.groupValues[1].toIntOrNull()?.also { people = it } != null
         }
 
         var eta: Int? = null
         if ("R03" in codes) {
             fun valid(minutes: Long?): Int? = minutes?.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt()
-            fun isClock(m: MatchResult) = isClockMinutes(search, m.groups[1]!!.range.first, m.groupValues[1])
+            fun isClock(m: MatchResult) = isClockMinutes(unclaimed, m.groups[1]!!.range.first, m.groupValues[1])
             // The first valid match of each pattern; the earliest of those, the earlier pattern on a tie.
             val found = DURATIONS.mapNotNull { (pattern, minutes) ->
                 firstValid(pattern, search) { m ->
-                    isFree(m) && valid(minutes(m)) != null && !isFractionPart(search, m.groups[1]!!.range.first) && !isClock(m)
+                    isFree(m) && valid(minutes(m)) != null && !isFractionPart(unclaimed, m.groups[1]!!.range.first) && !isClock(m)
                 }?.let { it to minutes }
             }.minByOrNull { (match, _) -> match.range.first }
             if (found != null) {
                 eta = valid(found.second(found.first))
-                used.add(found.first.range)
+                claim(found.first.range)
             } else {
                 take(BARE_DURATION) { m ->
-                    m.groups[2] == null && !hasDecimalAfter(search, m) && !hasClockAfter(search, m) && !isClock(m) &&
+                    m.groups[2] == null && !hasDecimalAfter(unclaimed, m) && !hasClockAfter(unclaimed, m) && !isClock(m) &&
                         valid(number(m, 1))?.also { eta = it } != null
                 }
             }
         }
 
-        val laterCodes = search.split(' ').filter { CODE.matches(it) && it in MecpCodes.CODES }
+        val laterCodes = search.split(SPACE_RUN).filter { CODE.matches(it) && it in MecpCodes.CODES }
         return Message(
             severity = severity,
             codes = codes,
@@ -421,7 +440,7 @@ object Mecp {
         if (text.isEmpty()) return null
         val marked = StringBuilder()
         text.forEachIndexed { i, c -> marked.append(if (used.any { i in it }) TAKEN else c) }
-        return marked.split(' ')
+        return marked.split(SPACE_RUN)
             .map { word -> word.replace(TAKEN_WITH_MARKS, "") }
             .filter { word -> word.isNotEmpty() && word !in laterCodes }
             .joinToString(" ")
@@ -439,6 +458,9 @@ object Mecp {
     private fun times(a: Long?, b: Long): Long? = a?.let { runCatching { Math.multiplyExact(it, b) }.getOrNull() }
 
     private fun sum(a: Long?, b: Long?): Long? = if (a == null || b == null) null else runCatching { Math.addExact(a, b) }.getOrNull()
+
+    /** §6.1 decoder preprocessing (MECP 1.6.0): trailing §6.6 whitespace, removed before matching. */
+    private val TRAILING_SPACES = Regex("[$SPACES]+$")
 
     /** §6.1: characters a message must not contain, once one final line ending is dropped. */
     private val LINE_BREAKS = setOf('\r', '\n', '\u000C', '\u0085', '\u2028', '\u2029')

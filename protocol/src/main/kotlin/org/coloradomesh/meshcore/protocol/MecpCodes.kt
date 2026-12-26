@@ -3,8 +3,8 @@ package org.coloradomesh.meshcore.protocol
 /**
  * The English MECP code table: what each code means, and the severity and category names.
  *
- * From the MECP project's `languages/en.json` (github.com/mecp-org/MECP, tag v1.5.0, protocol
- * version 1.5.0, 120 codes), by the MECP contributors, licensed CC BY 4.0
+ * From the MECP project's `languages/en.json` (github.com/mecp-org/MECP, tag v1.6.0, protocol
+ * version 1.6.0, 126 codes), by the MECP contributors, licensed CC BY 4.0
  * (creativecommons.org/licenses/by/4.0). Copied unchanged. The protocol itself is CC0.
  *
  * Letter `U` is private use and has no meanings here (§6.5); [Mecp.codeMeanings] says so.
@@ -99,6 +99,9 @@ internal object MecpCodes {
         "C06" to "What is status",
         "C07" to "Can you reach",
         "C08" to "Rendezvous at",
+        "C09" to "Send police",
+        "C10" to "Send firefighters",
+        "C11" to "Send ambulance",
         "R01" to "Acknowledged",
         "R02" to "Help coming",
         "R03" to "ETA [time]",
@@ -106,10 +109,13 @@ internal object MecpCodes {
         "R05" to "Redirecting to",
         "R06" to "Stand by",
         "R07" to "Situation resolved / all clear",
+        "R08" to "Police coming",
+        "R09" to "Firefighters coming",
+        "R10" to "Ambulance coming",
         "D01" to "This is a drill",
         "D02" to "This is a test",
         "D03" to "End of drill",
-        "D04" to "Ignore previous — sent in error",
+        "D04" to "Ignore previous, sent in error",
         "D05" to "End of test",
         "L01" to "Beer / drinks",
         "L02" to "Coffee",
@@ -132,7 +138,7 @@ internal object MecpCodes {
         "L19" to "Festival / event here",
         "L20" to "Node test / ping",
         "X01" to "Dangerous person / threat nearby",
-        "X02" to "Area unsafe — avoid",
+        "X02" to "Area unsafe, avoid",
         "X03" to "Gunfire / explosions heard",
         "X04" to "Civil unrest / crowd danger",
         "X05" to "Theft / looting reported",
@@ -146,8 +152,8 @@ internal object MecpCodes {
         "H06" to "Have tools / equipment",
         "H07" to "Have shelter / space for [N]pax",
         "H08" to "Have transport / vehicle",
-        "B01" to "Automated distress beacon active — sender may be unresponsive",
-        "B02" to "Beacon acknowledged — reduce transmission rate",
-        "B03" to "Cancel beacon — I am OK",
+        "B01" to "Automated distress beacon active, sender may be unresponsive",
+        "B02" to "Beacon acknowledged, reduce transmission rate",
+        "B03" to "Cancel beacon, I am OK",
     )
 }

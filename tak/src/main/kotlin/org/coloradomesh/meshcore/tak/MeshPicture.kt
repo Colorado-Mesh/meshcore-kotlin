@@ -98,7 +98,8 @@ class MeshPicture(private val appName: String) {
     private val beaconCancels = LinkedHashMap<String, List<Cancel>>()
 
     /**
-     * B01 and B03 messages already acted on, by sender identity, sender's time and text: a copy
+     * B01 and B03 messages already acted on, by sender identity, sender's time and text
+     * ([Mecp.Message.line], so a copy spaced differently is the same message): a copy
      * heard again is the same message, whatever the clocks, and is not acted on twice. Without
      * this, a replayed cancel could end a beacon sent after it, or a replayed beacon come back
      * after its cancel, once a clock set wrong had been put right. Oldest first, up to
@@ -113,7 +114,7 @@ class MeshPicture(private val appName: String) {
      */
     private val seenRetractions = LinkedHashSet<String>()
 
-    private fun seenKey(id: String, sentAt: Long, message: Mecp.Message) = "$id|$sentAt|${message.raw}"
+    private fun seenKey(id: String, sentAt: Long, message: Mecp.Message) = "$id|$sentAt|${message.line}"
 
     private fun markSeen(key: String, seen: LinkedHashSet<String> = seenBeaconMessages) {
         seen.remove(key)
@@ -320,7 +321,10 @@ class MeshPicture(private val appName: String) {
      *
      * An active beacon (B01) has one marker per sender, which moves as the beacon repeats. Any
      * other message, a beacon acknowledgement (B02) included, since that comes from whoever
-     * answers the beacon, gets its own marker; a copy heard again lands on the same one.
+     * answers the beacon, gets its own marker; a copy heard again lands on the same one. The
+     * marker is keyed on the text as received ([Mecp.Message.raw]), so a copy spaced differently
+     * (MECP 1.6.0 reads both) gets a marker of its own; the histories of B01, B03 and D04 already
+     * heard use [Mecp.Message.line], so such a copy is never acted on twice.
      * [sentAt] is when the sender sent it, by their clock, in seconds.
      */
     fun putMecp(sender: MecpSender, where: String, message: Mecp.Message, nowSeconds: Long, sentAt: Long): MecpPlace? = synchronized(mecpMarks) {

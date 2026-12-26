@@ -103,14 +103,39 @@ object Mecp {
     private val SPACE_RUN = Regex("[$SPACES]+")
 
     /**
-     * §6.1's decode pattern: one line, a severity, one or more codes, and optional free text. Any
-     * run of §6.6 whitespace separates two codes or the codes from the free text, so
-     * `MECP/0/B01  help` is a MAYDAY (MECP 1.6.0). The free text neither starts nor ends with it.
+     * §6.1's decode pattern, read without a regex: `MECP/`, a severity from 0 to 3, `/`, one or
+     * more codes, and optional free text. Any run of §6.6 whitespace separates two codes or the
+     * codes from the free text, so `MECP/0/B01  help` is a MAYDAY (MECP 1.6.0). A code-shaped word
+     * followed by a separator or the end is a code; the first word that isn't starts the free
+     * text, which runs to the end. The caller has already refused line breaks and dropped trailing
+     * whitespace. A loop, not a regex: a JDK regex repeating a variable-length separator group
+     * recurses once per code and overflows the stack on a few thousand of them.
      */
-    private val MESSAGE = Regex(
-        """MECP/([0-3])/([A-Z][0-9]{2}(?:[$SPACES]+[A-Z][0-9]{2})*)""" +
-            """(?:[$SPACES]+([^$SPACES\n\f\r\u0085\u2028\u2029](?:[^\n\f\r\u0085\u2028\u2029]*[^$SPACES\n\f\r\u0085\u2028\u2029])?))?""",
-    )
+    private fun envelope(text: String): Triple<Int, List<String>, String?>? {
+        if (text.length < 10 || !text.startsWith("MECP/") || text[5] !in '0'..'3' || text[6] != '/') return null
+        val severity = text[5] - '0'
+        val codes = ArrayList<String>()
+        var at = 7
+        if (!isCodeAt(text, at)) return null
+        while (true) {
+            codes.add(text.substring(at, at + 3))
+            at += 3
+            if (at == text.length) return Triple(severity, codes, null)
+            var next = at
+            while (next < text.length && text[next] in SPACE_CHARS) next++
+            // A code is followed by a separator or the end, and a separator by a code or free text.
+            if (next == at || next == text.length) return null
+            if (isCodeAt(text, next) && (next + 3 == text.length || text[next + 3] in SPACE_CHARS)) {
+                at = next
+                continue
+            }
+            return Triple(severity, codes, text.substring(next))
+        }
+    }
+
+    private fun isCodeAt(text: String, at: Int): Boolean =
+        at + 3 <= text.length && text[at] in 'A'..'Z' && text[at + 1] in '0'..'9' && text[at + 2] in '0'..'9'
+
     private val CODE = Regex("""[A-Z][0-9]{2}""")
 
     /**
@@ -263,10 +288,7 @@ object Mecp {
         // MECP 1.6.0: trailing §6.6 whitespace is dropped, so a keyboard's trailing space still decodes.
         var end = line.length
         while (end > 0 && line[end - 1] in SPACE_CHARS) end--
-        val match = MESSAGE.matchEntire(line.substring(0, end)) ?: return null
-        val severity = match.groupValues[1].toInt()
-        val codes = match.groupValues[2].split(SPACE_RUN)
-        val freeText = match.groups[3]?.value
+        val (severity, codes, freeText) = envelope(line.substring(0, end)) ?: return null
         val search = freeText.orEmpty()
         val used = ArrayList<IntRange>()
 
